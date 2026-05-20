@@ -1,0 +1,80 @@
+{
+  "patient_id": 1,
+  "patient_name": "Patient One",
+  "date_recorded": "2026-05-20",
+  "biometrics": {
+    "upper_arm_length_mm": 215.4,
+    "forearm_length_mm": 226.5,
+    "shoulder_width_mm": null
+  },
+  "movements": {
+    "move1": {
+      "ga_fitness": 0.143881,
+      "profile": {
+        "sh_flex": {
+          "max_angle": 0.0,
+          "start_angle": 0.0,
+          "smoothness": 0.3519,
+          "time_to_peak_min": 1.5,
+          "time_to_peak_max": 6.5
+        },
+        "sh_abd": {
+          "max_angle": 0.0,
+          "start_angle": 0.0,
+          "smoothness": 0.3424,
+          "time_to_peak_min": 1.8,
+          "time_to_peak_max": 6.0
+        },
+        "el_flex": {
+          "max_angle": 90.0,
+          "start_angle": 0.0,
+          "smoothness": 0.3179,
+          "time_to_peak_min": 1.2,
+          "time_to_peak_max": 5.5
+        },
+        "wr_pron": {
+          "max_angle": 0.0,
+          "start_angle": 0.0,
+          "smoothness": 0.5,
+          "time_to_peak_min": 1.0,
+          "time_to_peak_max": 4.0
+        },
+        "thumb": {
+          "max_angle": 0.0,
+          "start_angle": 0.0,
+          "smoothness": 0.5,
+          "time_to_peak_min": 1.0,
+          "time_to_peak_max": 4.0
+        },
+        "index": {
+          "max_angle": 0.0,
+          "start_angle": 0.0,
+          "smoothness": 0.5,
+          "time_to_peak_min": 1.0,
+          "time_to_peak_max": 4.0
+        },
+        "middle": {
+          "max_angle": 0.0,
+          "start_angle": 0.0,
+          "smoothness": 0.5,
+          "time_to_peak_min": 1.0,
+          "time_to_peak_max": 4.0
+        },
+        "ring": {
+          "max_angle": 0.0,
+          "start_angle": 0.0,
+          "smoothness": 0.5,
+          "time_to_peak_min": 1.0,
+          "time_to_peak_max": 4.0
+        },
+        "pinky": {
+          "max_angle": 0.0,
+          "start_angle": 0.0,
+          "smoothness": 0.5,
+          "time_to_peak_min": 1.0,
+          "time_to_peak_max": 4.0
+        }
+      }
+    }
+  }
+}
