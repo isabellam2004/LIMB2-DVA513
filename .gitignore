@@ -18,6 +18,7 @@ compile_commands.json
 *.zip
 *.vcxproj
 *.sln
+__pycache__/
 
 # Bazel output/symlinks
 bazel-*

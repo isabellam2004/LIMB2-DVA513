@@ -1,0 +1,80 @@
+{
+  "patient_id": 99,
+  "patient_name": "Test Robot No Trajectory",
+  "date_recorded": "2026-05-20",
+  "biometrics": {
+    "upper_arm_length_mm": 215.4,
+    "forearm_length_mm": 226.5,
+    "shoulder_width_mm": null
+  },
+  "movements": {
+    "move1": {
+      "ga_fitness": 0.5,
+      "profile": {
+        "sh_flex": {
+          "max_angle": 120.0,
+          "start_angle": 90.0,
+          "smoothness": 0.5,
+          "time_to_peak_min": 1.0,
+          "time_to_peak_max": 4.0
+        },
+        "sh_abd": {
+          "max_angle": 45.0,
+          "start_angle": 0.0,
+          "smoothness": 0.5,
+          "time_to_peak_min": 1.0,
+          "time_to_peak_max": 4.0
+        },
+        "el_flex": {
+          "max_angle": 60.0,
+          "start_angle": 0.0,
+          "smoothness": 0.5,
+          "time_to_peak_min": 1.0,
+          "time_to_peak_max": 4.0
+        },
+        "wr_pron": {
+          "max_angle": 30.0,
+          "start_angle": 0.0,
+          "smoothness": 0.5,
+          "time_to_peak_min": 1.0,
+          "time_to_peak_max": 4.0
+        },
+        "thumb": {
+          "max_angle": 40.0,
+          "start_angle": 0.0,
+          "smoothness": 0.5,
+          "time_to_peak_min": 1.0,
+          "time_to_peak_max": 4.0
+        },
+        "index": {
+          "max_angle": 50.0,
+          "start_angle": 0.0,
+          "smoothness": 0.5,
+          "time_to_peak_min": 1.0,
+          "time_to_peak_max": 4.0
+        },
+        "middle": {
+          "max_angle": 50.0,
+          "start_angle": 0.0,
+          "smoothness": 0.5,
+          "time_to_peak_min": 1.0,
+          "time_to_peak_max": 4.0
+        },
+        "ring": {
+          "max_angle": 50.0,
+          "start_angle": 0.0,
+          "smoothness": 0.5,
+          "time_to_peak_min": 1.0,
+          "time_to_peak_max": 4.0
+        },
+        "pinky": {
+          "max_angle": 50.0,
+          "start_angle": 0.0,
+          "smoothness": 0.5,
+          "time_to_peak_min": 1.0,
+          "time_to_peak_max": 4.0
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,321 @@
+{
+  "patient_id": 1,
+  "patient_name": "Patient One",
+  "date_recorded": "2026-05-20",
+  "biometrics": {
+    "upper_arm_length_mm": 215.40,
+    "forearm_length_mm": 226.50,
+    "shoulder_width_mm": null
+  },
+  "movements": {
+    "move1": {
+      "ga_fitness": 0.143881,
+      "profile": {
+        "sh_flex": {
+          "max_angle": 40.2555,
+          "start_angle": 0.9702,
+          "smoothness": 0.3519,
+          "time_to_peak_min": 1.5139,
+          "time_to_peak_max": 6.5014
+        },
+        "sh_abd": {
+          "max_angle": 87.6193,
+          "start_angle": 59.9856,
+          "smoothness": 0.3424,
+          "time_to_peak_min": 1.8773,
+          "time_to_peak_max": 6.0348
+        },
+        "el_flex": {
+          "max_angle": 159.9536,
+          "start_angle": 35.4505,
+          "smoothness": 0.3179,
+          "time_to_peak_min": 3.8763,
+          "time_to_peak_max": 6.9850
+        },
+        "wr_pron": {
+          "max_angle": 59.6765,
+          "start_angle": 103.0630,
+          "smoothness": 0.8970,
+          "time_to_peak_min": 5.0428,
+          "time_to_peak_max": 5.2696
+        },
+        "thumb_MCP": {
+          "max_angle": 69.9874,
+          "start_angle": 39.9545,
+          "smoothness": 0.0029,
+          "time_to_peak_min": 0.3366,
+          "time_to_peak_max": 6.5596
+        },
+        "thumb_PIP": {
+          "max_angle": 89.9840,
+          "start_angle": 23.6807,
+          "smoothness": 0.0142,
+          "time_to_peak_min": 0.3212,
+          "time_to_peak_max": 5.2791
+        },
+        "index_MCP": {
+          "max_angle": 125.0653,
+          "start_angle": 85.4757,
+          "smoothness": 0.0076,
+          "time_to_peak_min": 0.7963,
+          "time_to_peak_max": 3.9245
+        },
+        "index_PIP": {
+          "max_angle": 115.2890,
+          "start_angle": 59.7996,
+          "smoothness": 0.0066,
+          "time_to_peak_min": 1.0463,
+          "time_to_peak_max": 3.1599
+        },
+        "middle_MCP": {
+          "max_angle": 135.1233,
+          "start_angle": 60.5426,
+          "smoothness": 0.0088,
+          "time_to_peak_min": 1.1947,
+          "time_to_peak_max": 4.0083
+        },
+        "middle_PIP": {
+          "max_angle": 99.1254,
+          "start_angle": 53.0748,
+          "smoothness": 0.0025,
+          "time_to_peak_min": 1.0121,
+          "time_to_peak_max": 3.2403
+        },
+        "ring_MCP": {
+          "max_angle": 141.5074,
+          "start_angle": 31.6485,
+          "smoothness": 0.0060,
+          "time_to_peak_min": 1.2048,
+          "time_to_peak_max": 4.4399
+        },
+        "ring_PIP": {
+          "max_angle": 110.6624,
+          "start_angle": 59.8345,
+          "smoothness": 0.0051,
+          "time_to_peak_min": 1.0981,
+          "time_to_peak_max": 3.5233
+        },
+        "pinky_MCP": {
+          "max_angle": 144.9820,
+          "start_angle": 57.3944,
+          "smoothness": 0.0067,
+          "time_to_peak_min": 1.2706,
+          "time_to_peak_max": 3.2466
+        },
+        "pinky_PIP": {
+          "max_angle": 119.9181,
+          "start_angle": 54.5138,
+          "smoothness": 0.0018,
+          "time_to_peak_min": 0.8144,
+          "time_to_peak_max": 3.8018
+        }
+      }
+    },
+    "move2": {
+      "ga_fitness": 0.171996,
+      "profile": {
+        "sh_flex": {
+          "max_angle": 43.8200,
+          "start_angle": 7.5875,
+          "smoothness": 0.0119,
+          "time_to_peak_min": 0.6194,
+          "time_to_peak_max": 6.9961
+        },
+        "sh_abd": {
+          "max_angle": 107.6144,
+          "start_angle": 59.9665,
+          "smoothness": 0.0026,
+          "time_to_peak_min": 4.0311,
+          "time_to_peak_max": 4.0530
+        },
+        "el_flex": {
+          "max_angle": 159.8993,
+          "start_angle": 73.1468,
+          "smoothness": 0.0163,
+          "time_to_peak_min": 2.2710,
+          "time_to_peak_max": 5.5995
+        },
+        "wr_pron": {
+          "max_angle": 139.4703,
+          "start_angle": 129.2858,
+          "smoothness": 0.6622,
+          "time_to_peak_min": 0.4356,
+          "time_to_peak_max": 1.4107
+        },
+        "thumb_MCP": {
+          "max_angle": 69.9771,
+          "start_angle": 23.9207,
+          "smoothness": 0.0019,
+          "time_to_peak_min": 0.6661,
+          "time_to_peak_max": 6.0386
+        },
+        "thumb_PIP": {
+          "max_angle": 89.9479,
+          "start_angle": 17.9685,
+          "smoothness": 0.0068,
+          "time_to_peak_min": 1.0752,
+          "time_to_peak_max": 6.0536
+        },
+        "index_MCP": {
+          "max_angle": 144.5274,
+          "start_angle": 49.6843,
+          "smoothness": 0.0046,
+          "time_to_peak_min": 3.2229,
+          "time_to_peak_max": 5.6924
+        },
+        "index_PIP": {
+          "max_angle": 119.9267,
+          "start_angle": 31.0528,
+          "smoothness": 0.0019,
+          "time_to_peak_min": 0.7173,
+          "time_to_peak_max": 5.2841
+        },
+        "middle_MCP": {
+          "max_angle": 144.9142,
+          "start_angle": 10.5127,
+          "smoothness": 0.0080,
+          "time_to_peak_min": 3.6870,
+          "time_to_peak_max": 6.9791
+        },
+        "middle_PIP": {
+          "max_angle": 119.9474,
+          "start_angle": 12.5207,
+          "smoothness": 0.0017,
+          "time_to_peak_min": 2.3275,
+          "time_to_peak_max": 6.9908
+        },
+        "ring_MCP": {
+          "max_angle": 142.4263,
+          "start_angle": 75.0451,
+          "smoothness": 0.0034,
+          "time_to_peak_min": 3.5986,
+          "time_to_peak_max": 6.9827
+        },
+        "ring_PIP": {
+          "max_angle": 119.9649,
+          "start_angle": 26.3224,
+          "smoothness": 0.0024,
+          "time_to_peak_min": 1.9050,
+          "time_to_peak_max": 5.3830
+        },
+        "pinky_MCP": {
+          "max_angle": 144.9686,
+          "start_angle": 8.1434,
+          "smoothness": 0.0047,
+          "time_to_peak_min": 2.8708,
+          "time_to_peak_max": 5.7216
+        },
+        "pinky_PIP": {
+          "max_angle": 119.9731,
+          "start_angle": 40.6141,
+          "smoothness": 0.0014,
+          "time_to_peak_min": 0.9202,
+          "time_to_peak_max": 6.0858
+        }
+      }
+    },
+    "move3": {
+      "ga_fitness": 0.151938,
+      "profile": {
+        "sh_flex": {
+          "max_angle": 42.6220,
+          "start_angle": 13.4387,
+          "smoothness": 0.0448,
+          "time_to_peak_min": 0.3724,
+          "time_to_peak_max": 6.5486
+        },
+        "sh_abd": {
+          "max_angle": 95.8454,
+          "start_angle": 59.9934,
+          "smoothness": 0.0253,
+          "time_to_peak_min": 0.3144,
+          "time_to_peak_max": 4.8584
+        },
+        "el_flex": {
+          "max_angle": 159.9881,
+          "start_angle": 158.2771,
+          "smoothness": 0.0255,
+          "time_to_peak_min": 1.3713,
+          "time_to_peak_max": 6.9715
+        },
+        "wr_pron": {
+          "max_angle": 104.4014,
+          "start_angle": 75.7330,
+          "smoothness": 0.5596,
+          "time_to_peak_min": 5.2993,
+          "time_to_peak_max": 5.8825
+        },
+        "thumb_MCP": {
+          "max_angle": 69.9987,
+          "start_angle": 25.5711,
+          "smoothness": 0.0035,
+          "time_to_peak_min": 1.3019,
+          "time_to_peak_max": 3.3407
+        },
+        "thumb_PIP": {
+          "max_angle": 89.9893,
+          "start_angle": 23.1778,
+          "smoothness": 0.0048,
+          "time_to_peak_min": 0.8342,
+          "time_to_peak_max": 6.9489
+        },
+        "index_MCP": {
+          "max_angle": 78.0946,
+          "start_angle": 74.1530,
+          "smoothness": 0.0026,
+          "time_to_peak_min": 1.0706,
+          "time_to_peak_max": 5.7479
+        },
+        "index_PIP": {
+          "max_angle": 71.0665,
+          "start_angle": 34.0632,
+          "smoothness": 0.0057,
+          "time_to_peak_min": 1.4816,
+          "time_to_peak_max": 4.7618
+        },
+        "middle_MCP": {
+          "max_angle": 71.8944,
+          "start_angle": 65.3996,
+          "smoothness": 0.0004,
+          "time_to_peak_min": 0.7337,
+          "time_to_peak_max": 6.9995
+        },
+        "middle_PIP": {
+          "max_angle": 97.8948,
+          "start_angle": 27.1726,
+          "smoothness": 0.0129,
+          "time_to_peak_min": 1.5294,
+          "time_to_peak_max": 6.9947
+        },
+        "ring_MCP": {
+          "max_angle": 115.0224,
+          "start_angle": 8.8471,
+          "smoothness": 0.0006,
+          "time_to_peak_min": 1.3570,
+          "time_to_peak_max": 5.8949
+        },
+        "ring_PIP": {
+          "max_angle": 91.3266,
+          "start_angle": 11.3639,
+          "smoothness": 0.0005,
+          "time_to_peak_min": 1.3772,
+          "time_to_peak_max": 6.9888
+        },
+        "pinky_MCP": {
+          "max_angle": 100.5502,
+          "start_angle": 12.5439,
+          "smoothness": 0.0173,
+          "time_to_peak_min": 1.9337,
+          "time_to_peak_max": 6.9942
+        },
+        "pinky_PIP": {
+          "max_angle": 119.9838,
+          "start_angle": 38.3520,
+          "smoothness": 0.0014,
+          "time_to_peak_min": 0.2156,
+          "time_to_peak_max": 6.9998
+        }
+      }
+    }
+  }
+}
