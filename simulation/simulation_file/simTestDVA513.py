@@ -333,8 +333,10 @@ planeId = p.loadURDF("plane.urdf")
 # cupId = p.loadURDF("cube.urdf", [0.0, 0.6, 0.6], p.getQuaternionFromEuler([0, 0, 0]), globalScaling=0.05)
 # p.changeVisualShape(cupId, -1, rgbaColor=[1, 0, 0, 1]) # Make the cup red
 
-# Path to the URDF-robot arm
-urdf_path = r"H:\DVA513\LIMB-HT25\LIMB Simulation\arm\right_arm.urdf"
+# --- 1. Path Configuration ---
+project_dir = os.path.abspath(os.path.dirname(__file__)) # Renamed projet_dir
+# IMPORTANT: The script expects 'right_arm.urdf' to be in 'arm/'
+urdf_path = os.path.join(project_dir, "arm", "right_arm.urdf") 
 
 print("Attempting to load robot...")
 
@@ -383,11 +385,11 @@ for name, key in joint_names_map.items():
     tk.Label(frame, textvariable=tor_var, width=12, fg="red").pack(side=tk.LEFT)
 
 # Extern sensors in the window
-# extra_frame = tk.Frame(sensor_window)
-# extra_frame.pack(padx=10, pady=5, fill=tk.X)
-# for ext_key in ["imu_roll", "imu_pitch", "imu_yaw", "emg_shoulder", "pressure_hand"]:
-#     sensor_vars[ext_key] = tk.StringVar(value="N/A")
-#     tk.Label(extra_frame, textvariable=sensor_vars[ext_key], font=('Arial', 9, 'italic')).pack(anchor='w')
+extra_frame = tk.Frame(sensor_window)
+extra_frame.pack(padx=10, pady=5, fill=tk.X)
+for ext_key in ["imu_roll", "imu_pitch", "imu_yaw", "emg_shoulder", "pressure_hand"]:
+    sensor_vars[ext_key] = tk.StringVar(value="N/A")
+    tk.Label(extra_frame, textvariable=sensor_vars[ext_key], font=('Arial', 9, 'italic')).pack(anchor='w')
 
 # Secure the sensor window so it doesn't shut down during errors
 def on_gui_close():
@@ -492,7 +494,7 @@ while running:
     sync_to_pybullet(my_arm, robot_id, human_joint_map, client=p, use_motors=True)
     p.stepSimulation()
 
-    # 4. Handling sensors och Tkinter-window
+    # 4. Handling sensors and Tkinter-window
     try:
         for name, key in joint_names_map.items():
             sensor_vars[f"{key}_angle"].set(f"{get_angles_deg(my_arm).get(key, 0):.1f} deg")

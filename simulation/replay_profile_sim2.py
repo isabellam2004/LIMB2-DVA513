@@ -20,6 +20,7 @@ MESSAGE_IDS = {
     "sh_abd":     0x221,  # Shoulder left/right
     "el_flex":    0x240,  # Elbow up/down
     "wr_pron":    0x260,  # Lower arm rotation
+    "index_MCP":  0x262,
     "thumb":      0x261,
     "index":      0x262,
     "middle":     0x263,
@@ -28,12 +29,13 @@ MESSAGE_IDS = {
 }
 
 # ---------------------------------------------------------------------------
-# MAPPA ROBOTLEDER TILL JSON-PROFILENS NYCKLAR (ÅTERSTÄLLD)
+# MAPPA THE ROBOT-LIMBS TO JSON FILE'S KEYS
 # ---------------------------------------------------------------------------
 GA_MAP = {
     "sh_flex": "shoulder_flexion",
     "sh_abd":  "shoulder_abduction",
     "el_flex": "elbow_flexion",
+    "index_MCP":  "hand_grasp",
 }
 
 def replay(profile_path, move_key, dry_run=False, duration=7.0, fps=50):
@@ -49,7 +51,7 @@ def replay(profile_path, move_key, dry_run=False, duration=7.0, fps=50):
         print(f"Error loading JSON profile: {e}")
         return
 
-    # Sätt upp UDP-socket för simulatorn
+    # UDP-socket setup for simulation
     UDP_IP = "127.0.0.1"
     UDP_PORT = 5005
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -67,7 +69,7 @@ def replay(profile_path, move_key, dry_run=False, duration=7.0, fps=50):
         print(f"No 'profile' section found inside movement '{move_key}'.")
         return
 
-    # Standard-startposition (Rakt ut i mitten)
+    # Standard-startposition
     target_start_angles = {
         "sh_flex": 0.0,
         "sh_abd": 0.0,
@@ -77,13 +79,14 @@ def replay(profile_path, move_key, dry_run=False, duration=7.0, fps=50):
         "index": 0.0,
         "middle": 0.0,
         "ring": 0.0,
-        "pinky": 0.0
+        "pinky": 0.0,
+        "index_MCP": 0.0
     }
 
-    # Denna håller koll på exakt var rörelsen slutar
+    # Remembers where the movement ends
     last_angles = target_start_angles.copy()
 
-    # Loopa igenom alla leder som sändaren stödjer
+    # Loop through the limbs the sender supports
     for joint_name, msg_id in MESSAGE_IDS.items():
         joint_data = movement_profile.get(joint_name)
         if not joint_data:
@@ -91,13 +94,13 @@ def replay(profile_path, move_key, dry_run=False, duration=7.0, fps=50):
             
         trajectory = joint_data.get("trajectory", [])
         
-        # SÄKRING FÖR ER PROFIL: Om trajectory saknas, bygg rampen manuellt här
+        # If no trajectory the ramp is built here
         if not trajectory and "start_angle" in joint_data and "max_angle" in joint_data:
             start_ang = joint_data["start_angle"]
             max_ang = joint_data["max_angle"]
             steps = int(duration * fps)
             
-            # Generera rampen
+            # Generate ramp
             trajectory = []
             for t in range(steps + 1):
                 alpha = t / steps
@@ -106,7 +109,7 @@ def replay(profile_path, move_key, dry_run=False, duration=7.0, fps=50):
         
         if trajectory:
             joint_trajectories[joint_name] = (msg_id, trajectory)
-            # KORRIGERING: Spara det FAKTISKA slutvärdet (max_angle) från profilen!
+            # Save the end value (max_angle) from the profile!
             last_angles[joint_name] = trajectory[-1][1]
 
     if not joint_trajectories:
@@ -114,7 +117,7 @@ def replay(profile_path, move_key, dry_run=False, duration=7.0, fps=50):
         return
 
     # =======================================================================
-    # STAG 1: KÖR PATIENTENS RÖRELSE
+    # STEP 1: RUN THE MOVEMENT
     # =======================================================================
     frame_count = max(len(traj) for _, traj in joint_trajectories.values())
     frame_period = 1.0 / fps
@@ -136,22 +139,22 @@ def replay(profile_path, move_key, dry_run=False, duration=7.0, fps=50):
     print("Movement playback completed.")
 
     # =======================================================================
-    # STAG 2: MJUK ÅTERGÅNG TILL GRUNDPOS POSITION (90, 0, 0...)
+    # STEP 2: SMOOTH RESET TO START POSITION
     # =======================================================================
     print("Returning smoothly to start position...")
     
-    return_duration = 3.0   # Återgången tar 3 sekunder
+    return_duration = 3.0   # Reset time is 3 sec
     return_steps = int(return_duration * fps)
     return_period = 1.0 / fps
 
     for step in range(return_steps + 1):
         alpha = step / return_steps
-        # Cosinus-smoothing för mjuk start och mjukt stopp
+        # Cosinus-smoothing for soft start and stop
         smooth_alpha = (1.0 - math.cos(alpha * math.pi)) / 2.0
         
         for joint, msg_id in MESSAGE_IDS.items():
-            start_pos = last_angles[joint]       # Startar från max_angle där vi slutade
-            end_pos = target_start_angles[joint] # Går till 90.0 (sh_flex) eller 0.0 (övriga)
+            start_pos = last_angles[joint]       # Starts from max_angle
+            end_pos = target_start_angles[joint] # Goes to sh_flex or 0.0
             
             current_angle = start_pos + (end_pos - start_pos) * smooth_alpha
             
@@ -164,7 +167,7 @@ def replay(profile_path, move_key, dry_run=False, duration=7.0, fps=50):
         time.sleep(return_period)
 
     # =======================================================================
-    # STAG 3: STABILISERING (Håll kvar signalen i 1 sekund)
+    # STEP 3: STABILIZING (Hold the signal in 1 sec)
     # =======================================================================
     print("Holding start position...")
     for _ in range(int(1.0 * fps)):
@@ -178,13 +181,13 @@ def replay(profile_path, move_key, dry_run=False, duration=7.0, fps=50):
 
     print("Back at start position. Ready for next movement command.")
 
-# ---------------------------------------------------------------------------
+# =======================================================================
 # Entry point
-# ---------------------------------------------------------------------------
+# =======================================================================
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Replay LIMB2 GA profile over message")
-    parser.add_argument("profile",  help="Path to patient profile JSON")
+    parser.add_argument("profile",  help="Path to subject profile JSON")
     parser.add_argument("movement", help="Movement key: move1, move2, or move3")
     parser.add_argument("--dry-run", action="store_true", help="Print messages, don't send")
     parser.add_argument("--duration", type=float, default=7.0, help="Total movement duration in seconds (default: 7.0)")
