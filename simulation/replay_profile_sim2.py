@@ -129,6 +129,8 @@ def replay(profile_path, move_key, dry_run=False, duration=7.0, fps=50):
             msg = f"{joint} 0x{msg_id:03X} {angle:.2f}"
             if not dry_run:
                 sock.sendto(msg.encode('utf-8'), (UDP_IP, UDP_PORT))
+            else:
+                print(msg)
         time.sleep(frame_period)
         
     print("Movement playback completed.")
@@ -156,6 +158,8 @@ def replay(profile_path, move_key, dry_run=False, duration=7.0, fps=50):
             msg = f"{joint} 0x{msg_id:03X} {current_angle:.2f}"
             if not dry_run:
                 sock.sendto(msg.encode('utf-8'), (UDP_IP, UDP_PORT))
+            else:
+                print(msg)
                 
         time.sleep(return_period)
 
@@ -168,6 +172,8 @@ def replay(profile_path, move_key, dry_run=False, duration=7.0, fps=50):
             msg = f"{joint} 0x{msg_id:03X} {target_start_angles[joint]:.2f}"
             if not dry_run:
                 sock.sendto(msg.encode('utf-8'), (UDP_IP, UDP_PORT))
+            else:
+                print(msg)
         time.sleep(return_period)
 
     print("Back at start position. Ready for next movement command.")
