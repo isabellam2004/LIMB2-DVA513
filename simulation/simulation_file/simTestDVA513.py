@@ -42,8 +42,8 @@ class Elbow:
         self.angle_x = 0.0  # Flexion
         self.angle_y = 0.0  # Pronation
         # Limits (in degrees)
-        self.min_angle_x = -90.0
-        self.max_angle_x = 0.0
+        self.min_angle_x = 0.0
+        self.max_angle_x = 160.0
         self.min_angle_y = -90.0
         self.max_angle_y = 90.0
 
@@ -303,31 +303,29 @@ physicsClient = p.connect(p.GUI)
 p.setAdditionalSearchPath(pybullet_data.getDataPath())
 p.setGravity(0, 0, -9.81)
 
-# Skapa miljön (Mark, bord och den röda kuben/koppen)
 planeId = p.loadURDF("plane.urdf")
 # tableId = p.loadURDF("table/table.urdf", [0, 0.8, -0.2], p.getQuaternionFromEuler([0, 0, 0]))
 # cupId = p.loadURDF("cube.urdf", [0.0, 0.6, 0.6], p.getQuaternionFromEuler([0, 0, 0]), globalScaling=0.05)
-# p.changeVisualShape(cupId, -1, rgbaColor=[1, 0, 0, 1]) # Gör kuben röd
+# p.changeVisualShape(cupId, -1, rgbaColor=[1, 0, 0, 1]) # Make the cup red
 
-# Sökväg till din URDF-robot
+# Path to the URDF-robot arm
 urdf_path = r"H:\DVA513\LIMB-HT25\LIMB Simulation\arm\right_arm.urdf"
 
 print("Attempting to load robot...")
-# Placeras på koordinaterna [0, 0.5, 0.4] så den står stabilt OVANPÅ bordet!
+
 robot_id = p.loadURDF(urdf_path, [0, 0, 1], useFixedBase=True)
 print("Robot loaded successfully!")
 
-# Initiera robotens interna logik och leder
+# Initialize the robot's intern logic and limbs
 my_arm = LimbArm()
 human_joint_map = build_human_joint_map(robot_id, p)
 
-# Sök efter dessa rader i simTestDVA513.py och ändra till följande:
-shoulder_x_smoother = AngleSmoother(0.0, max_speed=5.0)   # Höjd hastighet (t.ex. från 2.0 till 5.0)
-shoulder_y_smoother = AngleSmoother(0, max_speed=5.0)  # Startar på 90.0 och höjd hastighet
+shoulder_x_smoother = AngleSmoother(0.0, max_speed=5.0)
+shoulder_y_smoother = AngleSmoother(0, max_speed=5.0)
 shoulder_z_smoother = AngleSmoother(0.0, max_speed=5.0)
-elbow_smoother = AngleSmoother(0.0, max_speed=5.0)       # Höjd hastighet
+elbow_smoother = AngleSmoother(0.0, max_speed=5.0)
 
-# Mappning för Tkinter GUI-sensorfönstret
+# Mapping for Tkinter GUI-sensor-window
 joint_names_map = {
     "Shoulder X (Abduction)": "shoulder_x",
     "Shoulder Y (Flexion)": "shoulder_y",
@@ -335,7 +333,7 @@ joint_names_map = {
     "Elbow Flexion": "elbow_x"
 }
 
-# Skapa Tkinter GUI-fönstret för sensorer
+# Create Tkinter GUI-window for sensors
 print("Initializing sensor window (Tkinter)...")
 sensor_window = tk.Tk()
 sensor_window.title("LIMB Simulation - Real-time Sensors")
@@ -354,24 +352,24 @@ for name, key in joint_names_map.items():
     tk.Label(frame, textvariable=ang_var, width=12, fg="blue").pack(side=tk.LEFT)
     tk.Label(frame, textvariable=tor_var, width=12, fg="red").pack(side=tk.LEFT)
 
-# Lägg till extra sensorer i fönstret
-extra_frame = tk.Frame(sensor_window)
-extra_frame.pack(padx=10, pady=5, fill=tk.X)
-for ext_key in ["imu_roll", "imu_pitch", "imu_yaw", "emg_shoulder", "pressure_hand"]:
-    sensor_vars[ext_key] = tk.StringVar(value="N/A")
-    tk.Label(extra_frame, textvariable=sensor_vars[ext_key], font=('Arial', 9, 'italic')).pack(anchor='w')
+# Extern sensors in the window
+# extra_frame = tk.Frame(sensor_window)
+# extra_frame.pack(padx=10, pady=5, fill=tk.X)
+# for ext_key in ["imu_roll", "imu_pitch", "imu_yaw", "emg_shoulder", "pressure_hand"]:
+#     sensor_vars[ext_key] = tk.StringVar(value="N/A")
+#     tk.Label(extra_frame, textvariable=sensor_vars[ext_key], font=('Arial', 9, 'italic')).pack(anchor='w')
 
-# Säkra sensorfönstret så det inte stänger simulatorn vid fel
+# Secure the sensor window so it doesn't shut down during errors
 def on_gui_close():
     pass
 sensor_window.protocol("WM_DELETE_WINDOW", on_gui_close)
 
 print("Initializing Pygame interface...")
 pygame.init()
-pygame.display.set_mode((100, 100)) # Fångar tangentbordskommandon
+pygame.display.set_mode((100, 100)) # Gets comandos from keyboard
 
 # ---------------------------------------------------------------------------
-# UDP Lyssnare (Tråd för extern nätverkskommunikation)
+# UDP Listener
 # ---------------------------------------------------------------------------
 def udp_listener_thread():
     UDP_IP = "127.0.0.1"
@@ -379,16 +377,16 @@ def udp_listener_thread():
     
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.bind((UDP_IP, UDP_PORT))
-    sock.settimeout(0.1) # Gör att tråden inte låser sig vid avstängning
+    sock.settimeout(0.1) # So the thread isn't locking while running
     
     print(f"[UDP] Lyssnar efter meddelanden på port {UDP_PORT}...")
     
-    while running: # Körs så länge simulatorn är igång
+    while running: # Runs as long as the simulation is running
         try:
             data, addr = sock.recvfrom(1024)
             msg = data.decode('utf-8')
             
-            # Parsa strängen: "joint_namn 0xID vinkel"
+            # Parse string: "joint_name 0xID angle"
             parts = msg.split()
             if len(parts) < 3:
                 continue
@@ -396,13 +394,13 @@ def udp_listener_thread():
             joint_key = parts[0]
             angle_deg = float(parts[2])
             
-            # Uppdatera målvinklarna direkt i arm-hjärnan
+            # Update the angles directly in the arm-brain
             if joint_key == "sh_flex":
-                set_shoulder(my_arm, y=-angle_deg, mode="abs")
+                set_shoulder(my_arm, y=angle_deg, mode="abs")
             elif joint_key == "sh_abd":
-                set_shoulder(my_arm, x=-angle_deg, mode="abs")
+                set_shoulder(my_arm, x=angle_deg, mode="abs")
             elif joint_key == "el_flex":
-                set_elbow(my_arm, x=-angle_deg, mode="abs")
+                set_elbow(my_arm, x=angle_deg, mode="abs")
             elif joint_key == "index_MCP":
                 normalized_curl = clamp(angle_deg / 60.0, 0.0, 1.5)
                 my_arm.hand.curl = normalized_curl
@@ -412,7 +410,7 @@ def udp_listener_thread():
         except Exception as e:
             print(f"[UDP Error]: {e}")
 
-# --- STARTA TRÅDAR OCH KÖR SIMULATORN ---
+# --- START THREADS AND RUN THE SIMULATION ---
 running = True 
 
 listener_th = threading.Thread(target=udp_listener_thread)
@@ -422,14 +420,14 @@ listener_th.start()
 clock = pygame.time.Clock()
 print("[INFO] Startar simulatorloopen. Tryck på ESCAPE i simulatorfönstret för att stänga.")
 
-# Huvudloopen körs så länge running är True
+# Main loop runs as long as running = True
 while running:
-    # Kontrollera om PyBullet fortfarande är anslutet internt i loopen
+    # Control if PyBullet are still connected to internet in the loop
     if not p.isConnected():
         print("[WARNING] Tappade anslutningen till PyBullet fysikserver.")
         break
         
-    # 1. Hantera tangenttryckningar via Pygame (ENBART Escape stänger)
+    # 1. Handling keyboard with Pygame (Only ESCAPE to shutdown)
     for event in pygame.event.get():
         if event.type == pygame.QUIT:
             running = False
@@ -438,7 +436,7 @@ while running:
                 print("[INFO] Escape tryckt. Stänger simulatorn...")
                 running = False
 
-    # 2. Uppdatera mjukgöring (Smoother)
+    # 2. Update smoother
     target_sh_x = my_arm.shoulder.angle_x
     target_sh_y = my_arm.shoulder.angle_y
     target_sh_z = my_arm.shoulder.angle_z
@@ -454,11 +452,11 @@ while running:
     my_arm.shoulder.angle_z = current_sh_z
     my_arm.elbow.angle_x = current_el_x
 
-    # 3. Skicka vinklarna till PyBullet
+    # 3. Send angles to PyBullet
     sync_to_pybullet(my_arm, robot_id, human_joint_map, client=p, use_motors=True)
     p.stepSimulation()
 
-    # 4. Hantera sensorer och Tkinter-fönstret
+    # 4. Handling sensors och Tkinter-window
     try:
         for name, key in joint_names_map.items():
             sensor_vars[f"{key}_angle"].set(f"{get_angles_deg(my_arm).get(key, 0):.1f} deg")
@@ -469,13 +467,13 @@ while running:
 
     clock.tick(60)
 
-# --- SÄKER AVSTÄNGNING UTAN PYBULLET-FEL ---
+# --- SECURE SHUTDOWN ---
 print("Closing recources...")
-running = False # Stoppar UDP-tråden snyggt
+running = False # Stop the UDP-thread
 
 pygame.quit()
 
-# Gör en säker kontroll innan vi kopplar ifrån fysikservern
+# Control before shuting down
 if p.isConnected():
     p.disconnect()
     print("[INFO] PyBullet physics closed.")
