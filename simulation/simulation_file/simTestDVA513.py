@@ -46,6 +46,17 @@ class Elbow:
         self.max_angle_x = 0.0
         self.min_angle_y = -90.0
         self.max_angle_y = 90.0
+
+class Wrist:
+    """Wrist Joint 2-DoF"""
+    def __init__(self):
+        self.angle_x = 0.0  # Flexion
+        self.angle_z = 0.0  # Deviation
+        # Limits (in degrees)
+        self.min_angle_x = -70.0
+        self.max_angle_x = 80.0
+        self.min_angle_z = -20.0
+        self.max_angle_z = 45.0
         
 class AngleSmoother: # Renamed LisseurAngle to AngleSmoother
     def __init__(self, start_value, max_speed=2.0): # Renamed valeur_depart, vitesse_max
@@ -82,6 +93,7 @@ class LimbArm:
     def __init__(self):
         self.shoulder = Shoulder()
         self.elbow = Elbow()
+        self.wrist = Wrist()
         self.hand = Hand()
 
 # --- "Setter" Functions for the brain (applies limits) ---
@@ -105,6 +117,14 @@ def set_elbow(arm, x: float = None, y: float = None, mode: str = "abs") -> None:
         target = (arm.elbow.angle_y + y) if mode == "rel" else y
         arm.elbow.angle_y = clamp(target, arm.elbow.min_angle_y, arm.elbow.max_angle_y)
 
+def set_wrist(arm, x: float = None, z: float = None, mode: str = "abs") -> None:
+    if x is not None:
+        target = (arm.wrist.angle_x + x) if mode == "rel" else x
+        arm.wrist.angle_x = clamp(target, arm.wrist.min_angle_x, arm.wrist.max_angle_x)
+    if z is not None:
+        target = (arm.wrist.angle_z + z) if mode == "rel" else z
+        arm.wrist.angle_z = clamp(target, arm.wrist.min_angle_z, arm.wrist.max_angle_z)
+
 # --- "Getter" Functions (read brain state) ---
 def get_angles_deg(arm):
     return {
@@ -113,6 +133,8 @@ def get_angles_deg(arm):
         "shoulder_z": arm.shoulder.angle_z,
         "elbow_x": arm.elbow.angle_x,
         "elbow_y": arm.elbow.angle_y,
+        "wrist_x": arm.wrist.angle_x,
+        "wrist_z": arm.wrist.angle_z,
     }
 
 def get_angles_rad(arm):
@@ -225,6 +247,9 @@ def build_human_joint_map(robot_id, client):
         
         "jRightElbow_roty": "elbow_x",
         "jRightElbow_rotz": "elbow_y",
+        
+        "jRightWrist_rotx": "wrist_x",
+        "jRightWrist_rotz": "wrist_z",
 
         # --- MODIFICATION HERE: REMOVING JOINT_3 ---
         "index_joint_1": "index_1", "index_joint_2": "index_2", # "index_joint_3": "index_3",  <-- REMOVED
@@ -324,13 +349,18 @@ shoulder_x_smoother = AngleSmoother(0.0, max_speed=5.0)
 shoulder_y_smoother = AngleSmoother(0, max_speed=5.0)
 shoulder_z_smoother = AngleSmoother(0.0, max_speed=5.0)
 elbow_smoother = AngleSmoother(0.0, max_speed=5.0)
+wrist_x_smoother    = AngleSmoother(0.0, max_speed=2.0)
+wrist_z_smoother    = AngleSmoother(0.0, max_speed=2.0)
 
 # Mapping for Tkinter GUI-sensor-window
 joint_names_map = {
-    "Shoulder X (Abduction)": "shoulder_x",
-    "Shoulder Y (Flexion)": "shoulder_y",
-    "Shoulder Z (Rotation)": "shoulder_z",
-    "Elbow Flexion": "elbow_x"
+    "Sh_x": "shoulder_x",
+    "Sh_y": "shoulder_y",
+    "Sh_z": "shoulder_z",
+    "Elb_x": "elbow_x",
+    "Elb_y": "elbow_y",
+    "Wr_x": "wrist_x",
+    "Wr_z": "wrist_z"
 }
 
 # Create Tkinter GUI-window for sensors
@@ -441,16 +471,22 @@ while running:
     target_sh_y = my_arm.shoulder.angle_y
     target_sh_z = my_arm.shoulder.angle_z
     target_el_x = my_arm.elbow.angle_x
+    target_wr_x = my_arm.wrist.angle_x
+    target_wr_z = my_arm.wrist.angle_z
 
     current_sh_x = shoulder_x_smoother.update(target_sh_x)
     current_sh_y = shoulder_y_smoother.update(target_sh_y)
     current_sh_z = shoulder_z_smoother.update(target_sh_z)
     current_el_x = elbow_smoother.update(target_el_x)
+    current_wr_x = wrist_x_smoother.update(target_wr_x)
+    current_wr_z = wrist_z_smoother.update(target_wr_z)
 
     my_arm.shoulder.angle_x = current_sh_x
     my_arm.shoulder.angle_y = current_sh_y
     my_arm.shoulder.angle_z = current_sh_z
     my_arm.elbow.angle_x = current_el_x
+    my_arm.wrist.angle_x = current_wr_x
+    my_arm.wrist.angle_z = current_wr_z
 
     # 3. Send angles to PyBullet
     sync_to_pybullet(my_arm, robot_id, human_joint_map, client=p, use_motors=True)
