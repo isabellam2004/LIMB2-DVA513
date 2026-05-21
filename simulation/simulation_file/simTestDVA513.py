@@ -42,11 +42,11 @@ class Elbow:
         self.angle_x = 0.0  # Flexion
         self.angle_y = 0.0  # Pronation
         # Limits (in degrees)
-        self.min_angle_x = 0.0
-        self.max_angle_x = 160.0
+        self.min_angle_x = -90.0
+        self.max_angle_x = 0.0
         self.min_angle_y = -90.0
         self.max_angle_y = 90.0
-
+        
 class AngleSmoother: # Renamed LisseurAngle to AngleSmoother
     def __init__(self, start_value, max_speed=2.0): # Renamed valeur_depart, vitesse_max
         """
@@ -396,11 +396,11 @@ def udp_listener_thread():
             
             # Update the angles directly in the arm-brain
             if joint_key == "sh_flex":
-                set_shoulder(my_arm, y=angle_deg, mode="abs")
+                set_shoulder(my_arm, y=-angle_deg, mode="abs")
             elif joint_key == "sh_abd":
-                set_shoulder(my_arm, x=angle_deg, mode="abs")
+                set_shoulder(my_arm, x=-angle_deg, mode="abs")
             elif joint_key == "el_flex":
-                set_elbow(my_arm, x=angle_deg, mode="abs")
+                set_elbow(my_arm, x=-angle_deg, mode="abs")
             elif joint_key == "index_MCP":
                 normalized_curl = clamp(angle_deg / 60.0, 0.0, 1.5)
                 my_arm.hand.curl = normalized_curl
