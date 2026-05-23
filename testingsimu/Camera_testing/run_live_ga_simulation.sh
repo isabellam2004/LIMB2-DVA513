@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SIM_DIR="/Users/sarazrno/LIMB-HT25/LIMB Simulation"
+SIM_APP="$SIM_DIR/simulation.py"
+
+SIM_PYTHON="python3"
+if [[ -x "$SIM_DIR/.mamba_limb_sim/bin/python" ]]; then
+  SIM_PYTHON="$SIM_DIR/.mamba_limb_sim/bin/python"
+elif [[ -x "$SIM_DIR/.venv_limb_sim311/bin/python" ]]; then
+  SIM_PYTHON="$SIM_DIR/.venv_limb_sim311/bin/python"
+elif [[ -x "$SIM_DIR/.venv_limb_sim/bin/python" ]]; then
+  SIM_PYTHON="$SIM_DIR/.venv_limb_sim/bin/python"
+fi
+
+if [[ ! -f "$SIM_APP" ]]; then
+  echo "[ERROR] Missing DVA513 simulation app: $SIM_APP" >&2
+  exit 1
+fi
+
+if ! pgrep -f "simulation.py --no-sensors --udp-camera" >/dev/null 2>&1; then
+  echo "[START] Starting LIMB-HT25 PyBullet simulation.py..."
+  (cd "$SIM_DIR" && "$SIM_PYTHON" "$SIM_APP" --no-sensors --udp-camera --control-source pybullet) &
+  sleep 3
+else
+  echo "[START] LIMB-HT25 simulation.py already running."
+fi
+
+# Same live camera/queue flow as run_live_ga_queue.sh, but every accepted
+# movement is replayed in the PyBullet simulation instead of being sent to LIMB.
+python3 "$SCRIPT_DIR/live_replay_queue.py" \
+  --simulate \
+  --simulation-script "$SCRIPT_DIR/send_command_plan_to_dva513_sim.py" \
+  "$@"
