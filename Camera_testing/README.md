@@ -1,3 +1,9 @@
+## Current Clean Workflow
+
+Use `START_HERE.md` first. This README still contains older setup notes and
+some archived DMP/simulation commands that are not part of the current main
+camera/live queue flow.
+
 ## Expected Folder Layout
 
 This project is meant to live inside a local MediaPipe checkout:
@@ -104,6 +110,80 @@ Menu options:
 - `2` - Live mode. Loads patient JSON files from `Camera_testing/json_files`, identifies the patient, and checks GA movement profiles.
 
 Press `q` in the OpenCV window to exit.
+
+## 5. DMP / IK Test Output
+
+The camera app identifies the patient and movement. The GA profile replay is kept in a separate script so the robot command path can be tested safely before CAN is enabled.
+
+In Live mode, the camera continuously writes its latest safe bridge decision here:
+
+```text
+Camera_testing/json_files/robot_bridge/latest_limb_selection.json
+```
+
+That file contains patient ID, movement name, GA profile path, score, and `safe_to_send_directly: false`.
+
+Safe dry-run from the repo root:
+
+```bash
+cd ~/mediapipe/LIMB2-DVA513
+./Camera_testing/run_dmp_dry_run.sh 1 move1
+```
+
+This reads:
+
+```text
+Camera_testing/json_files/ga_profiles/patient_1_profile.json
+```
+
+and writes a review file with every generated CAN angle:
+
+```text
+Camera_testing/json_files/robot_command_tests/patient_1_move1_dmp_commands.json
+```
+
+Try the other movements:
+
+```bash
+./Camera_testing/run_dmp_dry_run.sh 1 move2
+./Camera_testing/run_dmp_dry_run.sh 1 move3
+```
+
+After the camera has detected a patient/movement in Live mode, replay the latest camera-selected movement as a dry-run:
+
+```bash
+./Camera_testing/run_selected_dmp_dry_run.sh
+```
+
+To send the exact same DMP command plan into the LIMB-HT25 PyBullet simulation instead of real CAN:
+
+```bash
+./Camera_testing/run_selected_dmp_simulation.sh
+```
+
+This does not modify the original LIMB-HT25 simulation files. It uses the added bridge file:
+
+```text
+/Users/sarazrno/LIMB-HT25/LIMB Simulation/simulation_from_limb2_commands.py
+```
+
+The simulation keeps the shoulder slightly abducted/outward at startup for safety, matching the real LIMB setup instead of forcing the arm back to zero.
+
+Useful tuning knobs:
+
+```bash
+FPS=8 DURATION=12 ./Camera_testing/run_dmp_dry_run.sh 1 move1
+./Camera_testing/run_dmp_dry_run.sh 1 move3 --trajectory-generator smoothstep
+./Camera_testing/run_dmp_dry_run.sh 1 move3 --joints sh_flex,el_flex
+```
+
+Real CAN sending is intentionally locked behind an environment variable:
+
+```bash
+SEND_TO_LIMB=1 ./Camera_testing/run_dmp_real.sh 1 move1
+```
+
+Only run real CAN on the LIMB/Jetson setup where `can0` is configured. On macOS, use dry-run and the exported JSON command plan.
 
 ## JSON Data
 

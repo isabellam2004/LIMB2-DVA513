@@ -1,848 +1,3 @@
-#if 0
-#include <algorithm>
-#include <array>
-#include <chrono>
-#include <cctype>
-#include <cmath>
-#include <cstring>
-#include <filesystem>
-#include <fstream>
-#include <iostream>
-#include <limits>
-#include <memory>
-#include <optional>
-#include <sstream>
-#include <string>
-#include <utility>
-#include <vector>
-
-#include <iostream>
-#include <fstream>
-#include <sstream>
-#include <cmath>
-#include <vector>
-#include <string>
-#include <chrono>
-#include <algorithm>
-#include <filesystem>
-#include <cstring>
-
-#ifndef M_PI
-#define M_PI 3.14159265358979323846
-#endif
-
-#include "depthai/depthai.hpp"
-#include <opencv2/opencv.hpp>
-
-using namespace std;                                      // Use standard namespace for strings, vectors, and IO.
-using namespace std::chrono;                              // Use chrono for high-resolution timing.
-using namespace cv;                                      // Use OpenCV for image processing and visualization.
-namespace fs = std::filesystem;                           // Alias for filesystem operations like directory scanning.
-
-constexpr float TORSO_OFFSET_MM       = 300.0f;           // Vertical distance to create a torso point for shoulder angle math.
-constexpr double TIME_PER_RECORDING   = 8.0;              // Fixed time limit for each movement capture in Training mode.
-constexpr double ARM_MATCH_TOLERANCE  = 50.0;             // Threshold for biometric matching of arm segment lengths.
-constexpr float SMOOTHING_ALPHA       = 0.35f;            // EMA filter coefficient; smaller values increase smoothness/latency.
-constexpr float MAX_POINT_JUMP_MM     = 180.0f;           // Max allowed distance between frames to reject tracking artifacts.
-constexpr float MIN_ARM_SEGMENT_MM    = 80.0f;            // Minimum length for a human arm segment to be considered valid.
-constexpr float MAX_ARM_SEGMENT_MM    = 700.0f;           // Maximum length for a human arm segment to be considered valid.
-constexpr float MAX_CONNECTED_Z_DIFF_MM = 600.0f;         // Max depth jump allowed between two connected skeletal joints.
-constexpr float MAX_HAND_WRIST_Z_DIFF_MM = 450.0f;        // Max depth difference allowed between wrist and finger keypoints.
-constexpr float MAX_POSE_ARM_Z_DIFF_MM = 850.0f;          // Max depth allowed for full pose landmarks relative to the arm.
-constexpr float DEPTH_FOREGROUND_PERCENTILE = 0.25f;      // Percentile used to select front-most pixels from a depth ROI.
-
-struct Point3D { float x; float y; float z; };            // Structure representing a coordinate in 3D space.
-
-struct NamedPoint3D {                                     // Structure linking a descriptive name to a 3D point.
-    string name;                                          // The label for the landmark (e.g., "wrist").
-    Point3D point;                                        // The spatial data for the landmark.
-};
-
-struct BiometricFrame {                                   // A snapshot of all biometric data for a single frame.
-    double timestamp;                                     // Time index relative to session start.
-    int    userId;                                        // Unique patient identifier.
-    string sessionType;                                   // Type of session (Training or Live).
-    double upperArmLength;                                // Distance from shoulder to elbow.
-    double forearmLength;                                 // Distance from elbow to wrist.
-    double elbowFlexionAngle;                             // Bend angle of the elbow joint.
-    double shoulderFlexionAngle;                          // Orientation angle of the humerus.
-    double wristVelocity;                                 // Instantaneous speed of the wrist.
-    double wristAcceleration;                             // Rate of change in wrist velocity.
-    double wristJerk;                                     // Rate of change in wrist acceleration (smoothness).
-    std::vector<NamedPoint3D> armLandmarks3D;             // Labels and coordinates for primary arm joints.
-    std::vector<Point3D> poseLandmarks3D;                 // Coordinates for the full 17-point body pose.
-    std::vector<Point3D> handLandmarks3D;                 // Coordinates for the 21-point hand landmarks.
-};
-
-struct PatientProfile {                                   // Stored biometric averages for a specific user.
-    int    patientId;                                     // Unique ID for the patient.
-    double averageUpperArmLength;                         // Mean humerus length across previous recordings.
-    double averageForearmLength;                          // Mean radius/ulna length across previous recordings.
-    double maxElbowAngle;                                 // Peak range of motion captured for the elbow.
-    double maxJerk;                                       // Peak jerk recorded (lower indicates more fluid motion).
-};
-
-struct SessionConfig {                                    // Configuration state for the active program loop.
-    string sessionType;                                   // Name of the mode (Training/Live).
-    string informationMessage;                            // Status message for the UI.
-    bool   isValid;                                       // Success flag for session initialization.
-};
-
-const std::vector<std::pair<int, int>> HAND_CONNECTIONS = { // Mapping of which hand points to connect for drawing.
-    {0,1}, {1,2}, {2,3}, {3,4},
-    {0,5}, {5,6}, {6,7}, {7,8},
-    {5,9}, {9,10}, {10,11}, {11,12},
-    {9,13}, {13,14}, {14,15}, {15,16},
-    {13,17}, {0,17}, {17,18}, {18,19}, {19,20}
-};
-
-class KinematicAnalyzer {                                 // Utility class for biometric calculations.
-public:
-    static double calculateDistanceBetweenPoints(Point3D p1, Point3D p2) { // 3D Euclidean distance between two points.
-        return sqrt(pow(p2.x - p1.x, 2) + pow(p2.y - p1.y, 2) + pow(p2.z - p1.z, 2));
-    }
-
-    static double calculateAngleBetweenThreePoints(Point3D p1, Point3D p2, Point3D p3) { // Angle at joint p2.
-        Point3D vA = {p1.x - p2.x, p1.y - p2.y, p1.z - p2.z}; // Vector from joint to first point.
-        Point3D vB = {p3.x - p2.x, p3.y - p2.y, p3.z - p2.z}; // Vector from joint to third point.
-
-        double dot  = (vA.x * vB.x) + (vA.y * vB.y) + (vA.z * vB.z); // Dot product of vectors.
-        double magA = sqrt(vA.x * vA.x + vA.y * vA.y + vA.z * vA.z); // Magnitude of Vector A.
-        double magB = sqrt(vB.x * vB.x + vB.y * vB.y + vB.z * vB.z); // Magnitude of Vector B.
-
-        if (magA == 0 || magB == 0) return 0.0;           // Guard against division by zero.
-        return acos(max(-1.0, min(1.0, dot / (magA * magB)))) * (180.0 / M_PI); // Return degrees.
-    }
-};
-
-static bool isValidNormalizedPoint(const dai::Point2f& point) { // Verify AI keypoint is within 0-1 frame bounds.
-    return point.x >= 0.0f && point.x <= 1.0f && point.y >= 0.0f && point.y <= 1.0f;
-}
-
-static Point2f normalizedToPixel(const dai::Point2f& point, const Size& size) { // Map 0-1 range to image pixels.
-    return Point2f(point.x * static_cast<float>(size.width - 1),
-                   point.y * static_cast<float>(size.height - 1));
-}
-
-static Point2f scalePixelBetweenFrames(const Point2f& point, const Size& fromSize, const Size& toSize) { // Resize pixel coordinate.
-    if (fromSize.width <= 1 || fromSize.height <= 1 || toSize.width <= 1 || toSize.height <= 1) {
-        return Point2f(0.0f, 0.0f);
-    }
-
-    float xNorm = point.x / static_cast<float>(fromSize.width - 1); // Normalize X.
-    float yNorm = point.y / static_cast<float>(fromSize.height - 1); // Normalize Y.
-    return Point2f(xNorm * static_cast<float>(toSize.width - 1),
-                   yNorm * static_cast<float>(toSize.height - 1));
-}
-
-static Point2f clampPixelPoint(const Point2f& point, const Size& size) { // Restrict pixel to image borders.
-    return Point2f(
-        std::clamp(point.x, 0.0f, static_cast<float>(size.width - 1)),
-        std::clamp(point.y, 0.0f, static_cast<float>(size.height - 1))
-    );
-}
-
-static bool isValid3DPoint(const Point3D& point) {        // Check if depth sensor successfully captured point.
-    return point.z > 0.0f;
-}
-
-static Point3D invalidPoint3D() {                         // Return an empty point for failed tracking.
-    return {0.0f, 0.0f, 0.0f};
-}
-
-static void writePoint3DJSON(ofstream& jsonFile, const Point3D& point) { // Format a 3D coordinate for JSON.
-    jsonFile << "{\"x\": " << point.x
-             << ", \"y\": " << point.y
-             << ", \"z\": " << point.z
-             << ", \"valid\": " << (isValid3DPoint(point) ? "true" : "false") << "}";
-}
-
-static Point3D smoothPoint3D(const Point3D& current, const Point3D& previous, bool hasPrevious) { // EMA Filter.
-    if (!isValid3DPoint(current)) {                       // If current frame failed, use last valid frame.
-        return hasPrevious ? previous : Point3D{0.0f, 0.0f, 0.0f};
-    }
-
-    if (!hasPrevious || !isValid3DPoint(previous)) {      // If first valid frame, initialize filter.
-        return current;
-    }
-
-    double jump = KinematicAnalyzer::calculateDistanceBetweenPoints(previous, current);
-    if (jump > MAX_POINT_JUMP_MM) {                       // Filter out extreme tracking glitches.
-        return previous;
-    }
-
-    return {                                              // Blend new and old data.
-        previous.x + (current.x - previous.x) * SMOOTHING_ALPHA,
-        previous.y + (current.y - previous.y) * SMOOTHING_ALPHA,
-        previous.z + (current.z - previous.z) * SMOOTHING_ALPHA
-    };
-}
-
-static std::vector<Point3D> smoothPointVector3D(const std::vector<Point3D>& current, const std::vector<Point3D>& previous) {
-    std::vector<Point3D> smoothed;                        // Container for filtered landmarks.
-    smoothed.reserve(current.size());                     // Optimize memory allocation.
-
-    for (size_t i = 0; i < current.size(); i++) {         // Iterate and smooth each skeletal joint.
-        bool hasPrevious = i < previous.size() && isValid3DPoint(previous[i]);
-        Point3D previousPoint = hasPrevious ? previous[i] : Point3D{0.0f, 0.0f, 0.0f};
-        smoothed.push_back(smoothPoint3D(current[i], previousPoint, hasPrevious));
-    }
-
-    return smoothed;
-}
-
-static bool isPlausibleArmGeometry(const Point3D& shoulder, const Point3D& elbow, const Point3D& wrist) { // Biology check.
-    if (!isValid3DPoint(shoulder) || !isValid3DPoint(elbow) || !isValid3DPoint(wrist)) {
-        return false;                                     // Fail if any arm joint is missing.
-    }
-
-    double upperArm = KinematicAnalyzer::calculateDistanceBetweenPoints(shoulder, elbow);
-    double forearm = KinematicAnalyzer::calculateDistanceBetweenPoints(elbow, wrist);
-    double shoulderElbowZDiff = std::abs(shoulder.z - elbow.z);
-    double elbowWristZDiff = std::abs(elbow.z - wrist.z);
-
-    return upperArm >= MIN_ARM_SEGMENT_MM &&              // Check for valid bone lengths.
-           upperArm <= MAX_ARM_SEGMENT_MM &&
-           forearm >= MIN_ARM_SEGMENT_MM &&
-           forearm <= MAX_ARM_SEGMENT_MM &&
-           shoulderElbowZDiff <= MAX_CONNECTED_Z_DIFF_MM && // Check for valid depth continuity.
-           elbowWristZDiff <= MAX_CONNECTED_Z_DIFF_MM;
-}
-
-static void rejectHandDepthOutliers(std::vector<Point3D>& handLandmarks, const Point3D& wrist) { // Depth sanity check.
-    if (!isValid3DPoint(wrist)) return;                   // Exit if wrist reference is missing.
-
-    for (auto& point : handLandmarks) {                   // Invalidate fingers too far behind/ahead of wrist.
-        if (isValid3DPoint(point) && std::abs(point.z - wrist.z) > MAX_HAND_WRIST_Z_DIFF_MM) {
-            point = invalidPoint3D();
-        }
-    }
-}
-
-static void rejectPoseDepthOutliers(std::vector<Point3D>& poseLandmarks, const Point3D& shoulder, const Point3D& elbow, const Point3D& wrist) {
-    if (!isValid3DPoint(shoulder) || !isValid3DPoint(elbow) || !isValid3DPoint(wrist)) return;
-
-    float armReferenceZ = (shoulder.z + elbow.z + wrist.z) / 3.0f; // Center of arm depth.
-    for (auto& point : poseLandmarks) {                   // Filter full body points based on arm distance.
-        if (isValid3DPoint(point) && std::abs(point.z - armReferenceZ) > MAX_POSE_ARM_Z_DIFF_MM) {
-            point = invalidPoint3D();
-        }
-    }
-}
-
-std::vector<uint8_t> toPlanar(const cv::Mat& mat) {       // Convert OpenCV image to NN planar format.
-    cv::Mat resized;
-    cv::resize(mat, resized, cv::Size(224, 224));          // Scaling for Hand Landmark model.
-    cv::cvtColor(resized, resized, cv::COLOR_BGR2RGB);    // Color space conversion.
-
-    std::vector<uint8_t> data(224 * 224 * 3);             // Planar buffer (R-R-R, G-G-G, B-B-B).
-    std::vector<cv::Mat> channels(3);
-    cv::split(resized, channels);                         // Separate color planes.
-    memcpy(data.data(), channels[0].data, 224 * 224);     // Copy Red.
-    memcpy(data.data() + 224 * 224, channels[1].data, 224 * 224); // Copy Green.
-    memcpy(data.data() + 2 * 224 * 224, channels[2].data, 224 * 224); // Copy Blue.
-    return data;
-}
-
-Point3D get3DPointFromNormalizedPoint(Point2f normalizedPoint, Mat& depthMat, const std::vector<std::vector<float>>& intrinsics) {
-    int dw = depthMat.cols;                               // Get depth image resolution.
-    int dh = depthMat.rows;
-    if (dw <= 0 || dh <= 0) {                             // Guard against empty sensor data.
-        return {0.0f, 0.0f, 0.0f};
-    }
-
-    int dx = std::clamp(static_cast<int>(normalizedPoint.x * dw), 0, dw - 1); // Map to pixel X.
-    int dy = std::clamp(static_cast<int>(normalizedPoint.y * dh), 0, dh - 1); // Map to pixel Y.
-
-    std::vector<uint16_t> validDepths;                    // Buffer for neighbor pixels.
-    for(int i = -4; i <= 4; i++) {                        // Scan 9x9 area around the AI landmark.
-        for(int j = -4; j <= 4; j++) {
-            int nx = std::clamp(dx + j, 0, dw - 1);
-            int ny = std::clamp(dy + i, 0, dh - 1);
-            uint16_t z_val = depthMat.at<uint16_t>(ny, nx); // Get depth in mm.
-
-            if(z_val > 0 && z_val < 5000) {               // Filter valid range (0-5 meters).
-                validDepths.push_back(z_val);
-            }
-        }
-    }
-
-    float z_mm = 0.0f;
-    if (!validDepths.empty()) {                           // Find stable depth using foreground percentile.
-        std::sort(validDepths.begin(), validDepths.end());
-        size_t index = static_cast<size_t>((validDepths.size() - 1) * DEPTH_FOREGROUND_PERCENTILE);
-        z_mm = static_cast<float>(validDepths[index]);
-    }
-
-    if(z_mm > 0) {                                        // Pinhole camera back-projection.
-        float x_mm = (dx - intrinsics[0][2]) * z_mm / intrinsics[0][0]; // Calculate world X.
-        float y_mm = (dy - intrinsics[1][2]) * z_mm / intrinsics[1][1]; // Calculate world Y.
-        return {x_mm, y_mm, z_mm};
-    }
-    return {0.0f, 0.0f, 0.0f};
-}
-
-Point3D get3DPointFromFramePixel(Point2f framePt, const Size& frameSize, Mat& depthMat, const std::vector<std::vector<float>>& intrinsics) {
-    if (frameSize.width <= 1 || frameSize.height <= 1) {  // Basic sanity check.
-        return {0.0f, 0.0f, 0.0f};
-    }
-
-    Point2f normalizedPoint(                              // Re-normalize pixel back to 0-1 range.
-        framePt.x / static_cast<float>(frameSize.width - 1),
-        framePt.y / static_cast<float>(frameSize.height - 1)
-    );
-    normalizedPoint.x = std::clamp(normalizedPoint.x, 0.0f, 1.0f);
-    normalizedPoint.y = std::clamp(normalizedPoint.y, 0.0f, 1.0f);
-    return get3DPointFromNormalizedPoint(normalizedPoint, depthMat, intrinsics);
-}
-
-SessionConfig configureSession(int menuChoice, int patientId) { // Startup menu logic.
-    if (menuChoice == 1) {                                // Training/Calibration mode setup.
-        if (patientId <= 0) return {"", "Invalid patient ID.", false};
-        return {"Training", "Starting CALIBRATION for Patient " + to_string(patientId) + " (Records 9 JSONs)", true};
-    }
-    if (menuChoice == 2) {                                // Live system mode setup.
-        return {"Live_Tracking", "Starting LIVE TRACKING (Auto-identifies patient)", true};
-    }
-    return {"", "Invalid choice.", false};
-}
-
-void saveRecordingToJSON(const vector<BiometricFrame>& data, int patientId, const string& suffix) { // Data persistence.
-    string filename = "patient_" + to_string(patientId) + "_" + suffix + ".json";
-    ofstream jsonFile(filename);                          // Open file for writing.
-    if (!jsonFile.is_open()) return;
-
-    jsonFile << "[\n";                                    // Start JSON array.
-    for (size_t i = 0; i < data.size(); i++) {
-        jsonFile << "  {\n"                               // Store all kinematic metrics per frame.
-                 << "    \"time\": "               << data[i].timestamp            << ",\n"
-                 << "    \"upper_arm_length\": "   << data[i].upperArmLength       << ",\n"
-                 << "    \"forearm_length\": "     << data[i].forearmLength        << ",\n"
-                 << "    \"elbow_flexion\": "      << data[i].elbowFlexionAngle    << ",\n"
-                 << "    \"shoulder_flexion\": "   << data[i].shoulderFlexionAngle << ",\n"
-                 << "    \"wrist_velocity\": "     << data[i].wristVelocity        << ",\n"
-                 << "    \"wrist_acceleration\": " << data[i].wristAcceleration    << ",\n"
-                 << "    \"wrist_jerk\": "         << data[i].wristJerk            << ",\n";
-
-        jsonFile << "    \"arm_landmarks_3d\": [";        // Write primary limb labels.
-        for (size_t j = 0; j < data[i].armLandmarks3D.size(); j++) {
-            jsonFile << "{\"name\": \"" << data[i].armLandmarks3D[j].name << "\", \"x\": "
-                     << data[i].armLandmarks3D[j].point.x << ", \"y\": "
-                     << data[i].armLandmarks3D[j].point.y << ", \"z\": "
-                     << data[i].armLandmarks3D[j].point.z << ", \"valid\": "
-                     << (isValid3DPoint(data[i].armLandmarks3D[j].point) ? "true" : "false") << "}";
-            if (j < data[i].armLandmarks3D.size() - 1) jsonFile << ", ";
-        }
-        jsonFile << "],\n";
-
-        jsonFile << "    \"pose_landmarks_3d\": [";       // Write the full body skeleton indices.
-        for (size_t j = 0; j < data[i].poseLandmarks3D.size(); j++) {
-            jsonFile << "{\"id\": " << j << ", \"x\": " << data[i].poseLandmarks3D[j].x
-                     << ", \"y\": " << data[i].poseLandmarks3D[j].y
-                     << ", \"z\": " << data[i].poseLandmarks3D[j].z
-                     << ", \"valid\": " << (isValid3DPoint(data[i].poseLandmarks3D[j]) ? "true" : "false") << "}";
-            if (j < data[i].poseLandmarks3D.size() - 1) jsonFile << ", ";
-        }
-        jsonFile << "],\n";
-
-        jsonFile << "    \"hand_landmarks_3d\": [";       // Write finger keypoints.
-        for (size_t j = 0; j < data[i].handLandmarks3D.size(); j++) {
-            writePoint3DJSON(jsonFile, data[i].handLandmarks3D[j]);
-            if (j < data[i].handLandmarks3D.size() - 1) jsonFile << ", ";
-        }
-        jsonFile << "]\n  }";
-        jsonFile << (i < data.size() - 1 ? ",\n" : "\n"); // Array delimiter.
-    }
-    jsonFile << "]\n";                                    // End JSON array.
-    jsonFile.close();
-    cout << "[EXPORT] Saved: " << filename << "\n";
-}
-
-double parseJsonField(const string& line, const string& key) { // Mini-parser for biometric files.
-    size_t pos = line.find("\"" + key + "\":");           // Locate the field key.
-    if (pos == string::npos) return -1.0;
-    size_t valStart = line.find(":", pos) + 1;            // Jump to the value.
-    while (valStart < line.size() && (line[valStart] == ' ' || line[valStart] == '\t')) valStart++;
-    return stod(line.substr(valStart));                   // Convert string value to double.
-}
-
-vector<PatientProfile> loadAllPatientProfiles() {         // Profile database initialization.
-    vector<PatientProfile> profiles;
-    for (const auto& entry : fs::directory_iterator(".")) { // Scan local directory for JSON files.
-        string fname = entry.path().filename().string();
-        if (fname.rfind("patient_", 0) != 0 || fname.find(".json") == string::npos) continue;
-
-        size_t u1 = fname.find('_');                      // Parse ID between underscores.
-        size_t u2 = fname.find('_', u1 + 1);
-        if (u1 == string::npos || u2 == string::npos) continue;
-
-        int pId = -1;
-        try { pId = stoi(fname.substr(u1 + 1, u2 - u1 - 1)); } catch (...) { continue; }
-
-        ifstream jsonFile(fname);                         // Open found patient data.
-        if (!jsonFile.is_open()) continue;
-
-        double tUal = 0, tFl = 0, tElbow = 0, tJerk = 0;
-        int frames = 0;
-        string line;
-        while (getline(jsonFile, line)) {                 // Accumulate averages for recognition.
-            double val;
-            if ((val = parseJsonField(line, "upper_arm_length")) > 0) { tUal += val; frames++; }
-            if ((val = parseJsonField(line, "forearm_length")) > 0) tFl += val;
-            if ((val = parseJsonField(line, "elbow_flexion")) > 0) tElbow += val;
-
-            size_t jPos = line.find("\"wrist_jerk\":");
-            if (jPos != string::npos) {                   // Parse jerk separately due to JSON nesting.
-                try { tJerk += abs(stod(line.substr(line.find(":", jPos) + 1))); } catch (...) {}
-            }
-        }
-        if (frames == 0) continue;
-
-        bool found = false;
-        for (auto& p : profiles) {                        // Average multiple files for the same user.
-            if (p.patientId == pId) {
-                p.averageUpperArmLength = (p.averageUpperArmLength + tUal / frames) / 2.0;
-                p.averageForearmLength  = (p.averageForearmLength + tFl / frames) / 2.0;
-                p.maxElbowAngle         = max(p.maxElbowAngle, tElbow / frames);
-                p.maxJerk               = max(p.maxJerk, tJerk / frames);
-                found = true; break;
-            }
-        }
-        if (!found) profiles.push_back({pId, tUal/frames, tFl/frames, tElbow/frames, tJerk/frames});
-    }
-    return profiles;
-}
-
-int identifyPatientFromBiometrics(double uArm, double fArm, const vector<PatientProfile>& profiles) {
-    int bestId = -1;                                      // Target ID.
-    double bestDiff = ARM_MATCH_TOLERANCE;                // Starting matching threshold.
-    for (const auto& p : profiles) {                      // Find patient with the most similar arm proportions.
-        double diff = abs(uArm - p.averageUpperArmLength) + abs(fArm - p.averageForearmLength);
-        if (diff < bestDiff) { bestDiff = diff; bestId = p.patientId; }
-    }
-    return bestId;
-}
-
-int main() {                                              // Execution start.
-    int menuChoice = 0, patientId = -1;
-    cout << " PROJECT LIMB: VISION SYSTEM STARTUP   \n"   // Operator UI Header.
-         << "  1. Training Phase (Record 9 JSON movements)\n"
-         << "  2. Live Tracking  (Auto-identify patient)\n"
-         << "Select mode: ";
-    cin >> menuChoice;
-
-    if (menuChoice == 1) {                                // Mode 1 requires an ID to label files.
-        cout << "Enter new Patient ID: ";
-        cin >> patientId;
-    }
-
-    SessionConfig session = configureSession(menuChoice, patientId); // Prepare software state.
-    if (!session.isValid) return 1;                       // Halt if configuration failed.
-    cout << "[INFO] " << session.informationMessage << "\n";
-
-    if (!fs::exists("hand_landmark_full_sh4.blob")) {      // Vital AI dependency check.
-        cerr << "[ERROR] Could not find hand_landmark_full_sh4.blob\n";
-        return 1;
-    }
-
-    vector<PatientProfile> loadedProfiles;
-    if (session.sessionType == "Live_Tracking") {         // Load biometrics for auto-matching.
-        loadedProfiles = loadAllPatientProfiles();
-        cout << "[OK] " << loadedProfiles.size() << " patient profiles loaded.\n";
-    }
-
-    vector<BiometricFrame> recordedFrames;                // RAM buffer for recordings.
-    int currentRecordingStep = 0;                         // Counter for the 9 calibration tasks.
-    bool recordingTimerStarted = false;                   // State tracker for recording clock.
-    double recordingStepStartTime = 0.0;                  // Start timestamp for current task.
-    const string recordingNames[9] = {"move1_slow", "move1_med", "move1_fast", "move2_slow", "move2_med", "move2_fast", "move3_slow", "move3_med", "move3_fast"};
-
-    Point3D prevWrist = {0,0,0};                          // Last wrist position for derivatives.
-    double prevTime = 0, prevVel = 0, prevAccel = 0;      // Last frame kinematics.
-    bool isFirstFrame = true;                             // Flag to initialize temporal calculations.
-    bool hasFilteredArm = false;                          // Filter state initialization.
-    Point3D filteredShoulder = {0,0,0}, filteredElbow = {0,0,0}, filteredWrist = {0,0,0};
-    std::vector<Point3D> filteredPoseLandmarks3D, filteredHandLandmarks3D;
-
-    auto device = make_shared<dai::Device>();             // Connect to the OAK-D hardware.
-    dai::Pipeline pipeline{device};                       // Create hardware process graph.
-
-    auto cameraNode = pipeline.create<dai::node::Camera>(); // Configure RGB sensor.
-    cameraNode->build(dai::CameraBoardSocket::CAM_A);
-
-    auto monoLeft = pipeline.create<dai::node::Camera>();  // Configure left stereo sensor.
-    monoLeft->build(dai::CameraBoardSocket::CAM_B);
-    auto monoRight = pipeline.create<dai::node::Camera>(); // Configure right stereo sensor.
-    monoRight->build(dai::CameraBoardSocket::CAM_C);
-
-    auto stereo = pipeline.create<dai::node::StereoDepth>(); // Setup depth processing node.
-    stereo->setDefaultProfilePreset(dai::node::StereoDepth::PresetMode::FAST_ACCURACY);
-    stereo->setDepthAlign(dai::CameraBoardSocket::CAM_A);  // Align depth frame to RGB image.
-    stereo->setOutputSize(640, 400);
-
-    monoLeft->requestOutput({640, 400})->link(stereo->left); // Link stereo pairs.
-    monoRight->requestOutput({640, 400})->link(stereo->right);
-
-    auto detectionNetwork = pipeline.create<dai::node::DetectionNetwork>(); // Setup YOLOv8 Node.
-    dai::NNModelDescription modelDesc;
-    modelDesc.model = (device->getPlatform() == dai::Platform::RVC2) ?
-        "luxonis/yolov8-nano-pose-estimation:coco-512x288" :
-        "luxonis/yolov8-large-pose-estimation:coco-640x352";
-    detectionNetwork->build(cameraNode, modelDesc);       // Build network for pose estimation.
-
-    auto lmNn = pipeline.create<dai::node::NeuralNetwork>(); // Setup Hand Landmark Node.
-    lmNn->setBlobPath("hand_landmark_full_sh4.blob");
-
-    auto qRgb = detectionNetwork->passthrough.createOutputQueue(); // Queue for RGB frames.
-    auto qDet = detectionNetwork->out.createOutputQueue(); // Queue for AI detections.
-    auto qDepth = stereo->depth.createOutputQueue(4, false); // Queue for depth maps.
-
-    auto qLmOut = lmNn->out.createOutputQueue(4, false);  // Queue for hand landmarks results.
-    auto qLmIn = lmNn->input.createInputQueue();          // Queue to send crops to hand AI.
-
-    pipeline.start();                                     // Activate the hardware pipeline.
-    auto calibData = device->readCalibration();           // Load lens intrinsics for 3D math.
-    auto startTime = steady_clock::now();                 // System start time.
-
-    Mat frame, depthMat;                                  // Buffers for visual data.
-    cv::Rect pendingHandRoi(0, 0, 0, 0);                  // ROI sent to AI.
-    cv::Rect currentHandRoi(0, 0, 0, 0);                  // ROI associated with current AI results.
-
-    bool handAiBusy = false;                              // Lock for hand landmark node.
-    std::vector<Point2f> currentHandPoints;               // 2D finger landmarks.
-    float currentHandScore = 0.0f;                        // AI confidence in hand detection.
-
-    while(pipeline.isRunning()) {                         // Main live processing loop.
-        auto inRgb = qRgb->tryGet<dai::ImgFrame>();       // Try to grab latest RGB frame.
-        auto inDet = qDet->tryGet<dai::ImgDetections>();  // Try to grab latest AI pose data.
-        auto inDepth = qDepth->tryGet<dai::ImgFrame>();   // Try to grab latest depth map.
-        auto inLm = qLmOut->tryGet<dai::NNData>();        // Try to grab latest hand AI data.
-
-        if(inRgb) frame = inRgb->getCvFrame();            // Convert to OpenCV format.
-        if(inDepth) depthMat = inDepth->getFrame();       // Convert to OpenCV format.
-
-        double curTimeSecs = duration_cast<milliseconds>(steady_clock::now() - startTime).count() / 1000.0;
-        if (!recordingTimerStarted) {                     // Start clock upon first sensor activity.
-            recordingTimerStarted = true;
-            recordingStepStartTime = curTimeSecs;
-        }
-
-        if(inLm != nullptr) {                             // Process asynchronous Hand AI results.
-            handAiBusy = false;                           // Unlock hand node.
-
-            dai::TensorInfo infoScore;                    // Extract confidence score layer.
-            if(inLm->getLayer("Identity_1", infoScore)) {
-                cv::Mat fp16Mat(1, 1, CV_16FC1, (void*)(inLm->getData().data() + infoScore.offset));
-                cv::Mat fp32Mat;
-                fp16Mat.convertTo(fp32Mat, CV_32FC1);     // Convert FP16 to FP32.
-                currentHandScore = fp32Mat.at<float>(0, 0);
-            }
-
-            dai::TensorInfo infoLm;                       // Extract landmark coordinate layer.
-            if (currentHandScore > 0.3f && pendingHandRoi.area() > 0 && inLm->getLayer("Identity_dense/BiasAdd/Add", infoLm)) {
-                cv::Mat fp16Mat(1, 63, CV_16FC1, (void*)(inLm->getData().data() + infoLm.offset));
-                cv::Mat fp32Mat;
-                fp16Mat.convertTo(fp32Mat, CV_32FC1);     // Convert FP16 to FP32.
-                float* landmarks = (float*)fp32Mat.data;
-
-                currentHandRoi = pendingHandRoi;          // Sync ROI with results.
-                currentHandPoints.clear();
-                for (int i = 0; i < 21; i++) {            // Normalize landmarks into full-frame space.
-                    float lmX = landmarks[i * 3] / 224.0f;
-                    float lmY = landmarks[i * 3 + 1] / 224.0f;
-                    Point2f mappedPoint(
-                        currentHandRoi.x + lmX * static_cast<float>(currentHandRoi.width - 1),
-                        currentHandRoi.y + lmY * static_cast<float>(currentHandRoi.height - 1)
-                    );
-
-                    if (!frame.empty()) {                 // Clamp to frame edges.
-                        mappedPoint = clampPixelPoint(mappedPoint, frame.size());
-                    }
-                    currentHandPoints.push_back(mappedPoint);
-                }
-            } else {                                      // Reset tracking on low confidence.
-                currentHandPoints.clear();
-                currentHandRoi = cv::Rect(0, 0, 0, 0);
-            }
-        }
-
-        bool personVisible = false, lowVisibility = false; // Detection state.
-        double elbowFlexion = 0, shoulderFlexion = 0;     // Measurement state.
-
-        if(inDet != nullptr && !frame.empty() && !depthMat.empty()) { // Processing block.
-            Mat cleanFrame = frame.clone();               // Keep copy for cropping.
-
-            for(const auto& detection : inDet->detections) { // Iterate through YOLOv8 detections.
-                auto keypoints = detection.keypoints->getPoints2f(); // Get 2D skeletal keypoints.
-
-                if (keypoints.size() > 9) {               // Validate person has enough joint data.
-                    int fw = frame.cols, fh = frame.rows;
-
-                    bool armKeypointsValid =              // Require shoulder, elbow, and wrist.
-                        isValidNormalizedPoint(keypoints[5]) &&
-                        isValidNormalizedPoint(keypoints[7]) &&
-                        isValidNormalizedPoint(keypoints[9]);
-
-                    if (armKeypointsValid) {              // Execute kinematic extraction.
-                        Point2f sPx = normalizedToPixel(keypoints[5], frame.size()); // 2D Shoulder.
-                        Point2f ePx = normalizedToPixel(keypoints[7], frame.size()); // 2D Elbow.
-                        Point2f wPx = normalizedToPixel(keypoints[9], frame.size()); // 2D Wrist.
-                        personVisible = true;
-
-                        line(frame, sPx, ePx, Scalar(0, 255, 255), 4); // Draw arm bones.
-                        line(frame, ePx, wPx, Scalar(0, 255, 255), 4);
-                        circle(frame, sPx, 8, Scalar(0, 0, 255), -1); // Draw joint markers.
-                        circle(frame, ePx, 8, Scalar(0, 255, 0), -1);
-                        circle(frame, wPx, 8, Scalar(255, 0, 0), -1);
-
-                        auto intrinsics = calibData.getCameraIntrinsics(dai::CameraBoardSocket::CAM_A, depthMat.cols, depthMat.rows);
-
-                        std::vector<Point3D> poseLandmarks3D; // Extract all pose points to 3D space.
-                        poseLandmarks3D.reserve(keypoints.size());
-                        for (const auto& keypoint : keypoints) {
-                            if (isValidNormalizedPoint(keypoint)) {
-                                poseLandmarks3D.push_back(get3DPointFromNormalizedPoint(Point2f(keypoint.x, keypoint.y), depthMat, intrinsics));
-                            } else {
-                                poseLandmarks3D.push_back({0.0f, 0.0f, 0.0f});
-                            }
-                        }
-
-                        Point3D pShoulder = get3DPointFromNormalizedPoint(Point2f(keypoints[5].x, keypoints[5].y), depthMat, intrinsics);
-                        Point3D pElbow    = get3DPointFromNormalizedPoint(Point2f(keypoints[7].x, keypoints[7].y), depthMat, intrinsics);
-                        Point3D pWrist    = get3DPointFromNormalizedPoint(Point2f(keypoints[9].x, keypoints[9].y), depthMat, intrinsics);
-
-                        if (isPlausibleArmGeometry(pShoulder, pElbow, pWrist)) { // Geometric validation.
-                            pShoulder = smoothPoint3D(pShoulder, filteredShoulder, hasFilteredArm); // Filter jitter.
-                            pElbow = smoothPoint3D(pElbow, filteredElbow, hasFilteredArm);
-                            pWrist = smoothPoint3D(pWrist, filteredWrist, hasFilteredArm);
-
-                            if (!isPlausibleArmGeometry(pShoulder, pElbow, pWrist)) { // Re-check biology after smoothing.
-                                lowVisibility = true;
-                                continue;
-                            }
-
-                            filteredShoulder = pShoulder; // Update filter states.
-                            filteredElbow = pElbow;
-                            filteredWrist = pWrist;
-                            hasFilteredArm = true;
-
-                            rejectPoseDepthOutliers(poseLandmarks3D, pShoulder, pElbow, pWrist); // Sanitize skeleton depth.
-                            poseLandmarks3D = smoothPointVector3D(poseLandmarks3D, filteredPoseLandmarks3D);
-                            rejectPoseDepthOutliers(poseLandmarks3D, pShoulder, pElbow, pWrist);
-                            if (poseLandmarks3D.size() > 9) { // Ensure key arm joints are exact.
-                                poseLandmarks3D[5] = pShoulder;
-                                poseLandmarks3D[7] = pElbow;
-                                poseLandmarks3D[9] = pWrist;
-                            }
-                            filteredPoseLandmarks3D = poseLandmarks3D;
-
-                            std::vector<NamedPoint3D> armLandmarks3D = { // Final kinematic joint set.
-                                {"left_shoulder", pShoulder},
-                                {"left_elbow", pElbow},
-                                {"left_wrist", pWrist}
-                            };
-
-                            std::vector<Point3D> handLandmarks3D; // Extract finger points to 3D space.
-                            handLandmarks3D.reserve(currentHandPoints.size());
-                            for (const auto& handPoint : currentHandPoints) {
-                                handLandmarks3D.push_back(get3DPointFromFramePixel(handPoint, frame.size(), depthMat, intrinsics));
-                            }
-                            rejectHandDepthOutliers(handLandmarks3D, pWrist); // Sanitize hand depth.
-                            handLandmarks3D = smoothPointVector3D(handLandmarks3D, filteredHandLandmarks3D);
-                            rejectHandDepthOutliers(handLandmarks3D, pWrist);
-                            filteredHandLandmarks3D = handLandmarks3D;
-
-                            // For Inverse Kinematics
-                            // if (session.sessionType == "Live_Tracking" && hasFilteredArm && !filteredHandLandmarks3D.empty())
-                            // {
-                            //     // Coordinates for the arm joints: shoulder, elbow and wrist
-                            //     std::vector<float> flatArmCoords = {
-                            //         filteredShoulder.x, filteredShoulder.y, filteredShoulder.z,
-                            //         filteredElbow.x, filteredElbow.y, filteredElbow.z,
-                            //         filteredWrist.x, filteredWrist.y, filteredWrist.z
-                            //     };
-                                
-                            //     // Coordinates for the finger joints:
-                            //     std::vector<float> flatHandCoords;
-                            //     for(const auto& pt : filteredHandLandmarks3D)
-                            //     {
-                            //         flatHandCoords.push_back(pt.x);
-                            //         flatHandCoords.push_back(pt.y);
-                            //         flatHandCoords.push_back(pt.z);
-                            //     }
-
-                            //     std::vector<float> flatTargetsCoords;
-                            //     // Target for the arm:
-                            //     flatTargetsCoords.push_back(filteredWrist.x);
-                            //     flatTargetsCoords.push_back(filteredWrist.y);
-                            //     flatTargetsCoords.push_back(filteredWrist.z);
-                            //     // Targets for the finger tips:
-                            //     int fingerTipIndices[] = {4, 8, 12, 16, 20};
-                            //     for(int idx : fingerTipIndices)
-                            //     {
-                            //         flatTargetsCoords.push_back(filteredHandLandmarks3D[idx].x);
-                            //         flatTargetsCoords.push_back(filteredHandLandmarks3D[idx].y);
-                            //         flatTargetsCoords.push_back(filteredHandLandmarks3D[idx].z);
-                            //     }
-                            
-                            //     auto result = fabrik(flatArmCoords, flatHandCoords, flatTargetCoords);
-
-                            //     // Print the joint coordinates:
-                            //     std::cout << "Joint positions:\n";
-
-                            //     std::cout << "Arm:\n";
-                            //     for(auto& joint : result.first)
-                            //     {
-                            //         std::cout
-                            //             << joint.x()
-                            //             << ", " << joint.y()
-                            //             << ", " << joint.z()
-                            //             << std::endl;
-                            //     }
-
-                            //     std::cout << "Hand:\n";
-                            //     for(auto& joint : result.second)
-                            //     {
-                            //         std::cout
-                            //             << joint.x()
-                            //             << ", " << joint.y()
-                            //             << ", " << joint.z()
-                            //             << std::endl;
-                            //     }
-                            // }
-
-                            double curUarm = KinematicAnalyzer::calculateDistanceBetweenPoints(pShoulder, pElbow); // Segments.
-                            double curFarm = KinematicAnalyzer::calculateDistanceBetweenPoints(pElbow, pWrist);
-
-                            elbowFlexion = KinematicAnalyzer::calculateAngleBetweenThreePoints(pShoulder, pElbow, pWrist);
-                            Point3D vTorso = {pShoulder.x, pShoulder.y + TORSO_OFFSET_MM, pShoulder.z}; // Virtual spine point.
-                            shoulderFlexion = KinematicAnalyzer::calculateAngleBetweenThreePoints(vTorso, pShoulder, pElbow);
-
-                            double curVel = 0, curAccel = 0, curJerk = 0; // Temporal derivatives.
-                            if (!isFirstFrame) {
-                                double dt = curTimeSecs - prevTime; // Calculate frame time delta.
-                                if (dt > 0) {
-                                    double distMoved = KinematicAnalyzer::calculateDistanceBetweenPoints(prevWrist, pWrist);
-                                    curVel = distMoved / dt; // 1st derivative (velocity).
-                                    curAccel = (curVel - prevVel) / dt; // 2nd derivative (acceleration).
-                                    curJerk = (curAccel - prevAccel) / dt; // 3rd derivative (jerk).
-                                }
-                            }
-
-                            if (session.sessionType == "Training" && currentRecordingStep < 9) { // Capture logic.
-                                recordedFrames.push_back({ // Push frame to buffer.
-                                    curTimeSecs, patientId, session.sessionType,
-                                    curUarm, curFarm, elbowFlexion, shoulderFlexion,
-                                    curVel, curAccel, curJerk,
-                                    armLandmarks3D,
-                                    poseLandmarks3D,
-                                    handLandmarks3D
-                                });
-
-                                if (curTimeSecs - recordingStepStartTime > TIME_PER_RECORDING) { // Interval check.
-                                    saveRecordingToJSON(recordedFrames, patientId, recordingNames[currentRecordingStep]);
-                                    recordedFrames.clear(); // Clear RAM for next task.
-                                    currentRecordingStep++; // Advance task.
-                                    recordingStepStartTime = curTimeSecs; // Reset clock.
-                                }
-                            }
-
-                            if (session.sessionType == "Live_Tracking" && patientId == -1) { // Recognition logic.
-                                patientId = identifyPatientFromBiometrics(curUarm, curFarm, loadedProfiles);
-                            }
-
-                            prevWrist = pWrist; // Shift temporal states.
-                            prevTime = curTimeSecs;
-                            prevVel = curVel;
-                            prevAccel = curAccel;
-                            isFirstFrame = false;
-                        } else {
-                            lowVisibility = true; // Geometry failed plausibility check.
-                        }
-
-                        if (!handAiBusy) {                 // Dynamic Hand ROI Targeting logic.
-                            Point2f armDir = wPx - ePx;    // Direction of forearm.
-                            double armLen = norm(armDir);
-                            if(armLen == 0) armLen = 1;
-                            armDir = armDir / armLen;      // Unit vector.
-
-                            Point2f handCenter = wPx + armDir * static_cast<float>(armLen * 0.3); // Predict hand center.
-                            int boxSize = std::max(static_cast<int>(armLen * 1.5), 120); // Dynamic box scaling.
-
-                            int x = std::clamp(static_cast<int>(std::lround(handCenter.x)) - boxSize / 2, 0, fw - 1); // Border clamp ROI.
-                            int y = std::clamp(static_cast<int>(std::lround(handCenter.y)) - boxSize / 2, 0, fh - 1);
-                            int wBox = std::min(boxSize, fw - x);
-                            int hBox = std::min(boxSize, fh - y);
-                            int side = std::min(wBox, hBox); // Force square ROI.
-
-                            if (side > 50) {              // Submit crop to Hand AI.
-                                pendingHandRoi = cv::Rect(x, y, side, side);
-                                cv::Mat croppedHand = cleanFrame(pendingHandRoi).clone();
-
-                                auto img = std::make_shared<dai::ImgFrame>();
-                                img->setType(dai::ImgFrame::Type::RGB888p);
-                                img->setWidth(224);
-                                img->setHeight(224);
-                                img->setData(toPlanar(croppedHand));
-                                qLmIn->send(img);         // Send to Neural Network input queue.
-
-                                handAiBusy = true;        // Set lock.
-                            }
-                        }
-                    } else {
-                        lowVisibility = true;             // AI failed to detect arm joints.
-                    }
-                }
-            }
-        }
-
-        if (!frame.empty()) {                             // UI Rendering.
-            if (currentHandScore > 0.3f && currentHandPoints.size() == 21) {
-                for (int i = 0; i < 21; i++) {            // Draw finger joint points.
-                    circle(frame, currentHandPoints[i], 4, Scalar(255, 0, 255), -1);
-                }
-                for (auto conn : HAND_CONNECTIONS) {      // Draw finger connections.
-                    line(frame, currentHandPoints[conn.first], currentHandPoints[conn.second], Scalar(255, 100, 255), 2);
-                }
-                if (currentHandRoi.area() > 0) {          // Draw hand tracking box.
-                    rectangle(frame, currentHandRoi, Scalar(100, 100, 100), 2);
-                }
-            }
-
-            putText(frame, "SYSTEM MODE: " + session.sessionType, Point(20, 30), FONT_HERSHEY_SIMPLEX, 0.8, Scalar(0, 255, 255), 2);
-
-            if (session.sessionType == "Training") {      // Training Mode Overlays.
-                putText(frame, "PATIENT ID: " + to_string(patientId), Point(20, 70), FONT_HERSHEY_SIMPLEX, 0.8, Scalar(255, 255, 255), 2);
-
-                if (currentRecordingStep < 9) {
-                    double timeElapsed = curTimeSecs - recordingStepStartTime;
-                    string taskStr = "TASK " + to_string(currentRecordingStep + 1) + "/9: " + recordingNames[currentRecordingStep] +
-                                     "  [" + to_string((int)timeElapsed) + "/" + to_string((int)TIME_PER_RECORDING) + "s]";
-                    putText(frame, taskStr, Point(20, 150), FONT_HERSHEY_SIMPLEX, 0.7, Scalar(0, 165, 255), 2);
-                } else {
-                    putText(frame, "ALL 9 RECORDINGS COMPLETE - Press 'Q'", Point(20, 150), FONT_HERSHEY_SIMPLEX, 0.8, Scalar(0, 255, 0), 2);
-                }
-            } else {                                      // Live Tracking Mode Overlays.
-                if (patientId == -1)
-                    putText(frame, "STATUS: SCANNING BIOMETRICS...", Point(20, 70), FONT_HERSHEY_SIMPLEX, 0.8, Scalar(0, 0, 255), 2);
-                else
-                    putText(frame, "STATUS: MATCHED - Patient " + to_string(patientId), Point(20, 70), FONT_HERSHEY_SIMPLEX, 0.8, Scalar(0, 255, 0), 2);
-            }
-
-            if (!personVisible && inDet != nullptr)       // Warning flags.
-                putText(frame, "! NO PERSON DETECTED", Point(20, 190), FONT_HERSHEY_SIMPLEX, 0.7, Scalar(0, 0, 255), 2);
-            else if (lowVisibility)
-                putText(frame, "! LOW VISIBILITY", Point(20, 190), FONT_HERSHEY_SIMPLEX, 0.7, Scalar(0, 165, 255), 2);
-
-            imshow("Project LIMB - Rehabilitation Vision System", frame); // Render window.
-        }
-
-        if(waitKey(1) == 'q') break;                      // Escape mechanism.
-    }
-
-    return 0;                                             // Successful termination.
-}
-#endif
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -926,10 +81,12 @@ constexpr double PERSON_MATCH_REQUIRED_MARGIN = 12.0;
 constexpr int LIVE_IDENTIFICATION_MIN_FRAMES = 12;
 constexpr int TRAINING_REPEATS_PER_SPEED = 2;
 constexpr double GA_MOVEMENT_MATCH_THRESHOLD = 45.0;
-constexpr double MOVEMENT_REFERENCE_MATCH_THRESHOLD = 95.0;
-constexpr double LIVE_PATIENT_MOVEMENT_MATCH_THRESHOLD = 220.0;
+constexpr double MOVEMENT_REFERENCE_MATCH_THRESHOLD = 245.0;
+constexpr double MOVEMENT_REFERENCE_REQUIRED_MARGIN = 18.0;
+constexpr double LIVE_PATIENT_MOVEMENT_MATCH_THRESHOLD = 255.0;
+constexpr double LIVE_PATIENT_MOVEMENT_REQUIRED_MARGIN = 45.0;
 constexpr double LIVE_PATIENT_SWITCH_MARGIN = 95.0;
-constexpr int LIVE_PATIENT_LOCK_FRAMES = 10;
+constexpr int LIVE_PATIENT_LOCK_FRAMES = 8;
 constexpr int LIVE_PATIENT_SWITCH_CONFIRM_FRAMES = 999999;
 constexpr double LIVE_MOVEMENT_WINDOW_SECONDS = 2.5;
 constexpr int LIVE_MOVEMENT_MIN_SAMPLES = 8;
@@ -989,11 +146,15 @@ struct PatientProfile {
     double averageArmRatio;
     double averageTotalArmLength;
     double averageShoulderWidth;
+    double averageHandSpan;
+    double averageHandTipDistance;
+    double averageFingerChainLength;
     double averageElbowAngle;
     double averageAbsJerk;
     double averageWristVelocity;
     int sampleCount;
     int shoulderWidthSampleCount;
+    int handSampleCount;
 };
 
 struct SessionConfig {
@@ -1031,7 +192,23 @@ struct MovementReferenceProfile {
     double maxElbowFlexion = 0.0;
     double averageWristVelocity = 0.0;
     double averageAbsJerk = 0.0;
+    double averageHandSpan = 0.0;
+    double minHandSpan = 0.0;
+    double maxHandSpan = 0.0;
+    double averageHandTipDistance = 0.0;
+    double minHandTipDistance = 0.0;
+    double maxHandTipDistance = 0.0;
+    double averageFingerCurl = 0.0;
+    double minFingerCurl = 0.0;
+    double maxFingerCurl = 0.0;
+    double averageWristTwist = 0.0;
+    double minWristTwist = 0.0;
+    double maxWristTwist = 0.0;
+    double averageWristUpperArmDistance = 0.0;
+    double minWristUpperArmDistance = 0.0;
+    double maxWristUpperArmDistance = 0.0;
     int sampleCount = 0;
+    int handSampleCount = 0;
 };
 
 struct LiveMovementSample {
@@ -1040,9 +217,15 @@ struct LiveMovementSample {
     double elbowFlexion = 0.0;
     double wristVelocity = 0.0;
     double absJerk = 0.0;
+    double handSpan = 0.0;
+    double handTipDistance = 0.0;
+    double fingerCurl = 0.0;
+    double wristTwist = 0.0;
+    double wristUpperArmDistance = 0.0;
 };
 
 struct LiveMovementFeatures {
+    double firstElbowFlexion = 0.0;
     double latestShoulderFlexion = 0.0;
     double latestElbowFlexion = 0.0;
     double averageShoulderFlexion = 0.0;
@@ -1053,7 +236,39 @@ struct LiveMovementFeatures {
     double maxElbowFlexion = 0.0;
     double averageWristVelocity = 0.0;
     double averageAbsJerk = 0.0;
+    double averageHandSpan = 0.0;
+    double minHandSpan = 0.0;
+    double maxHandSpan = 0.0;
+    double averageHandTipDistance = 0.0;
+    double minHandTipDistance = 0.0;
+    double maxHandTipDistance = 0.0;
+    double averageFingerCurl = 0.0;
+    double minFingerCurl = 0.0;
+    double maxFingerCurl = 0.0;
+    double averageWristTwist = 0.0;
+    double minWristTwist = 0.0;
+    double maxWristTwist = 0.0;
+    double firstWristTwist = 0.0;
+    double latestWristTwist = 0.0;
+    double firstFingerCurl = 0.0;
+    double latestFingerCurl = 0.0;
+    double averageWristUpperArmDistance = 0.0;
+    double minWristUpperArmDistance = 0.0;
+    double maxWristUpperArmDistance = 0.0;
+    double firstWristUpperArmDistance = 0.0;
+    double latestWristUpperArmDistance = 0.0;
     int sampleCount = 0;
+    int handSampleCount = 0;
+};
+
+struct LiveIdentityMovementMatch {
+    int patientId = -1;
+    string movementName;
+    double score = std::numeric_limits<double>::max();
+    double secondBestScore = std::numeric_limits<double>::max();
+    double nextDifferentSubjectScore = std::numeric_limits<double>::max();
+    double nextSameSubjectMovementScore = std::numeric_limits<double>::max();
+    bool valid = false;
 };
 
 const vector<pair<int, int>> HAND_CONNECTIONS = {
@@ -1071,18 +286,40 @@ const vector<pair<int, int>> ARM_CONNECTIONS = {
     TRACK_LEFT_ARM ? POSE_LEFT_WRIST : POSE_RIGHT_WRIST}
 };
 
+static fs::path cameraTestingDir() {
+    const vector<fs::path> candidates = {
+        fs::path("LIMB2-DVA513") / "Camera_testing",
+        fs::path("Camera_testing"),
+        fs::path("Camera_test")
+    };
+
+    for (const auto& candidate : candidates) {
+        std::error_code ec;
+        if (fs::exists(candidate, ec) && fs::is_directory(candidate, ec)) {
+            return candidate;
+        }
+    }
+
+    return fs::path("LIMB2-DVA513") / "Camera_testing";
+}
+
 static fs::path jsonDataDir() {
-    return fs::path("Camera_test") / "json_files";
+    return cameraTestingDir() / "json_files";
 }
 
 static fs::path gaProfileDir() {
     return jsonDataDir() / "ga_profiles";
 }
 
+static fs::path robotBridgeDir() {
+    return jsonDataDir() / "robot_bridge";
+}
+
 static void ensureJsonDataDirs() {
     std::error_code ec;
     fs::create_directories(jsonDataDir(), ec);
     fs::create_directories(gaProfileDir(), ec);
+    fs::create_directories(robotBridgeDir(), ec);
     if (ec) {
         cerr << "[WARN] Could not create JSON folders: " << ec.message() << "\n";
     }
@@ -1497,6 +734,8 @@ static void drawHand(Mat& frame, const vector<Point2f>& handPixels) {
     }
 }
 
+static double parseJsonFieldFromText(const string& text, const string& key, double fallback = 0.0);
+
 static void writePoint3DJSON(ofstream& jsonFile, const Point3D& point) {
     jsonFile << "{\"x\": " << point.x
         << ", \"y\": " << point.y
@@ -1504,9 +743,298 @@ static void writePoint3DJSON(ofstream& jsonFile, const Point3D& point) {
         << ", \"valid\": " << (isValid3DPoint(point) ? "true" : "false") << "}";
 }
 
+static double calculateHandSpan(const vector<Point3D>& handLandmarks) {
+    if (handLandmarks.size() <= 17) return 0.0;
+    const Point3D& indexMcp = handLandmarks[5];
+    const Point3D& pinkyMcp = handLandmarks[17];
+    if (!isValid3DPoint(indexMcp) || !isValid3DPoint(pinkyMcp)) return 0.0;
+    return KinematicAnalyzer::calculateDistanceBetweenPoints(indexMcp, pinkyMcp);
+}
+
+static double calculateHandTipDistance(const vector<Point3D>& handLandmarks) {
+    if (handLandmarks.size() <= 20 || !isValid3DPoint(handLandmarks[0])) return 0.0;
+    const int tipIds[] = {4, 8, 12, 16, 20};
+    double total = 0.0;
+    int count = 0;
+    for (int tipId : tipIds) {
+        if (isValid3DPoint(handLandmarks[tipId])) {
+            total += KinematicAnalyzer::calculateDistanceBetweenPoints(handLandmarks[0], handLandmarks[tipId]);
+            count++;
+        }
+    }
+    return count > 0 ? total / count : 0.0;
+}
+
+static double calculateFingerChainLength(const vector<Point3D>& handLandmarks) {
+    if (handLandmarks.size() <= 20) return 0.0;
+
+    const array<array<int, 4>, 5> fingerChains = {{
+        {1, 2, 3, 4},
+        {5, 6, 7, 8},
+        {9, 10, 11, 12},
+        {13, 14, 15, 16},
+        {17, 18, 19, 20}
+    }};
+
+    double totalLength = 0.0;
+    int validFingers = 0;
+    for (const auto& ids : fingerChains) {
+        double fingerLength = 0.0;
+        bool validFinger = true;
+        for (size_t i = 0; i + 1 < ids.size(); i++) {
+            const Point3D& a = handLandmarks[ids[i]];
+            const Point3D& b = handLandmarks[ids[i + 1]];
+            if (!isValid3DPoint(a) || !isValid3DPoint(b)) {
+                validFinger = false;
+                break;
+            }
+            fingerLength += KinematicAnalyzer::calculateDistanceBetweenPoints(a, b);
+        }
+
+        if (validFinger && fingerLength > 0.0) {
+            totalLength += fingerLength;
+            validFingers++;
+        }
+    }
+
+    return validFingers > 0 ? totalLength / validFingers : 0.0;
+}
+
+static double calculateFingerCurl(const vector<Point3D>& handLandmarks) {
+    if (handLandmarks.size() <= 20) return 0.0;
+
+    const array<array<int, 3>, 5> fingerJoints = {{
+        {2, 3, 4},
+        {5, 6, 8},
+        {9, 10, 12},
+        {13, 14, 16},
+        {17, 18, 20}
+    }};
+
+    double totalCurl = 0.0;
+    int count = 0;
+    for (const auto& ids : fingerJoints) {
+        const Point3D& base = handLandmarks[ids[0]];
+        const Point3D& mid = handLandmarks[ids[1]];
+        const Point3D& tip = handLandmarks[ids[2]];
+        if (!isValid3DPoint(base) || !isValid3DPoint(mid) || !isValid3DPoint(tip)) continue;
+
+        double angle = KinematicAnalyzer::calculateAngleBetweenThreePoints(base, mid, tip);
+        if (angle > 0.0) {
+            totalCurl += std::clamp(180.0 - angle, 0.0, 180.0);
+            count++;
+        }
+    }
+
+    return count > 0 ? totalCurl / count : 0.0;
+}
+
+static double calculateWristTwistProxy(const vector<Point3D>& handLandmarks) {
+    if (handLandmarks.size() <= 17) return 0.0;
+    const Point3D& indexMcp = handLandmarks[5];
+    const Point3D& pinkyMcp = handLandmarks[17];
+    if (!isValid3DPoint(indexMcp) || !isValid3DPoint(pinkyMcp)) return 0.0;
+
+    double dx = pinkyMcp.x - indexMcp.x;
+    double dy = pinkyMcp.y - indexMcp.y;
+    if (std::abs(dx) < 1e-3 && std::abs(dy) < 1e-3) return 0.0;
+
+    double angle = std::atan2(dy, dx) * 180.0 / M_PI;
+    while (angle > 90.0) angle -= 180.0;
+    while (angle < -90.0) angle += 180.0;
+    return std::clamp(angle, -90.0, 90.0);
+}
+
+static double calculateWristFlexionProxy(const vector<Point3D>& handLandmarks) {
+    if (handLandmarks.size() <= 9) return 0.0;
+    const Point3D& wrist = handLandmarks[0];
+    const Point3D& middleMcp = handLandmarks[9];
+    if (!isValid3DPoint(wrist) || !isValid3DPoint(middleMcp)) return 0.0;
+
+    double dx = middleMcp.x - wrist.x;
+    double dy = middleMcp.y - wrist.y;
+    double dz = middleMcp.z - wrist.z;
+    double flat = std::sqrt(dx * dx + dz * dz);
+    if (flat + std::abs(dy) < 1e-3) return 0.0;
+
+    double angle = std::atan2(-dy, flat) * 180.0 / M_PI;
+    return std::clamp(angle, -60.0, 60.0);
+}
+
+static double calculateWristDeviationProxy(const vector<Point3D>& handLandmarks) {
+    if (handLandmarks.size() <= 17) return 0.0;
+    const Point3D& wrist = handLandmarks[0];
+    const Point3D& indexMcp = handLandmarks[5];
+    const Point3D& pinkyMcp = handLandmarks[17];
+    if (!isValid3DPoint(wrist) || !isValid3DPoint(indexMcp) || !isValid3DPoint(pinkyMcp)) return 0.0;
+
+    double palmX = (indexMcp.x + pinkyMcp.x) * 0.5;
+    double palmZ = (indexMcp.z + pinkyMcp.z) * 0.5;
+    double dx = palmX - wrist.x;
+    double dz = palmZ - wrist.z;
+    if (std::abs(dx) + std::abs(dz) < 1e-3) return 0.0;
+
+    double angle = std::atan2(dx, dz) * 180.0 / M_PI;
+    return std::clamp(angle, -60.0, 60.0);
+}
+
+static double calculateWristUpperArmDistance(const Point3D& shoulder,
+    const Point3D& elbow,
+    const Point3D& wrist) {
+    if (!isValid3DPoint(shoulder) || !isValid3DPoint(elbow) || !isValid3DPoint(wrist)) {
+        return 0.0;
+    }
+
+    Point3D upperArmMidpoint{
+        (shoulder.x + elbow.x) * 0.5f,
+        (shoulder.y + elbow.y) * 0.5f,
+        (shoulder.z + elbow.z) * 0.5f
+    };
+    return KinematicAnalyzer::calculateDistanceBetweenPoints(wrist, upperArmMidpoint);
+}
+
+static double calculateWristUpperArmDistance(const vector<NamedPoint3D>& armLandmarks) {
+    if (armLandmarks.size() < 3) return 0.0;
+    return calculateWristUpperArmDistance(
+        armLandmarks[0].point,
+        armLandmarks[1].point,
+        armLandmarks[2].point
+    );
+}
+
+static double calculateWristUpperArmDistance(const vector<Point3D>& armPoints) {
+    if (armPoints.size() < 3) return 0.0;
+    return calculateWristUpperArmDistance(armPoints[0], armPoints[1], armPoints[2]);
+}
+
+static vector<Point3D> parsePointArrayFromLine(const string& line, const string& key) {
+    vector<Point3D> points;
+    size_t keyPos = line.find("\"" + key + "\"");
+    if (keyPos == string::npos) return points;
+    size_t arrayStart = line.find("[", keyPos);
+    size_t arrayEnd = line.find("]", arrayStart);
+    if (arrayStart == string::npos || arrayEnd == string::npos || arrayEnd <= arrayStart) return points;
+
+    size_t pos = arrayStart;
+    while (pos < arrayEnd) {
+        size_t objectStart = line.find("{", pos);
+        if (objectStart == string::npos || objectStart >= arrayEnd) break;
+        size_t objectEnd = line.find("}", objectStart);
+        if (objectEnd == string::npos || objectEnd > arrayEnd) break;
+
+        string objectText = line.substr(objectStart, objectEnd - objectStart + 1);
+        Point3D point{
+            static_cast<float>(parseJsonFieldFromText(objectText, "x", 0.0)),
+            static_cast<float>(parseJsonFieldFromText(objectText, "y", 0.0)),
+            static_cast<float>(parseJsonFieldFromText(objectText, "z", 0.0))
+        };
+        if (objectText.find("\"valid\": false") != string::npos) {
+            point = {0.0f, 0.0f, 0.0f};
+        }
+        points.push_back(point);
+        pos = objectEnd + 1;
+    }
+    return points;
+}
+
+static string jsonEscape(const string& value) {
+    string escaped;
+    escaped.reserve(value.size());
+    for (char c : value) {
+        if (c == '\\') {
+            escaped += "\\\\";
+        } else if (c == '"') {
+            escaped += "\\\"";
+        } else if (c == '\n') {
+            escaped += "\\n";
+        } else {
+            escaped += c;
+        }
+    }
+    return escaped;
+}
+
+static void writeLatestLimbSelectionJSON(int patientId,
+    const string& movementName,
+    const string& gaFile,
+    double score,
+    double timestamp) {
+    // This JSON file is the bridge between the C++ camera program and Python.
+    // The Python queue reads it and decides which subject/movement to replay.
+    ensureJsonDataDirs();
+    fs::path filename = robotBridgeDir() / "latest_limb_selection.json";
+    ofstream jsonFile(filename);
+    if (!jsonFile.is_open()) {
+        cerr << "[WARN] Could not write LIMB bridge JSON: " << filename << "\n";
+        return;
+    }
+
+    jsonFile << "{\n"
+        // New naming used in the report and current Python code.
+        << "  \"subject_id\": " << patientId << ",\n"
+        // Old naming kept so older scripts/data still work.
+        << "  \"patient_id\": " << patientId << ",\n"
+        << "  \"movement\": \"" << jsonEscape(movementName) << "\",\n"
+        << "  \"ga_file\": \"" << jsonEscape(gaFile) << "\",\n"
+        << "  \"ga_profile\": \"" << jsonEscape(gaFile) << "\",\n"
+        << "  \"movement_name\": \"" << jsonEscape(movementName) << "\",\n"
+        // CamelCase aliases are kept for compatibility.
+        << "  \"subjectId\": " << patientId << ",\n"
+        << "  \"patientId\": " << patientId << ",\n"
+        << "  \"score\": " << score << ",\n"
+        << "  \"identity_verified\": true,\n"
+        << "  \"auto_id_fail_closed\": true,\n"
+        << "  \"timestamp_s\": " << timestamp << ",\n"
+        << "  \"timestamp\": " << timestamp << ",\n"
+        << "  \"safe_to_send_directly\": false,\n"
+        << "  \"dry_run_command\": \"./LIMB2-DVA513/Camera_testing/run_live_ga_queue.sh --no-camera\",\n"
+        << "  \"next_step\": \"Run the dry_run_command first and review robot_command_tests JSON before real CAN.\"\n"
+        << "}\n";
+}
+
+static void writeLatestLiveStateJSON(int subjectId,
+    double timestamp,
+    double shoulderFlexion,
+    double shoulderAbduction,
+    double elbowFlexion,
+    double wristVelocity,
+    double fingerCurl,
+    double wristTwist,
+    double wristFlexion,
+    double wristDeviation,
+    double handSpan,
+    double handTipDistance,
+    bool handValid) {
+    // Lightweight live bridge for direct simulation puppeting. This is separate
+    // from latest_limb_selection.json, which is used for GA/movement replay.
+    ensureJsonDataDirs();
+    fs::path filename = robotBridgeDir() / "latest_live_state.json";
+    ofstream jsonFile(filename);
+    if (!jsonFile.is_open()) {
+        cerr << "[WARN] Could not write live state JSON: " << filename << "\n";
+        return;
+    }
+
+    jsonFile << "{\n"
+        << "  \"subject_id\": " << subjectId << ",\n"
+        << "  \"timestamp_s\": " << timestamp << ",\n"
+        << "  \"shoulder_flexion\": " << shoulderFlexion << ",\n"
+        << "  \"shoulder_abduction\": " << shoulderAbduction << ",\n"
+        << "  \"elbow_flexion\": " << elbowFlexion << ",\n"
+        << "  \"wrist_velocity\": " << wristVelocity << ",\n"
+        << "  \"finger_curl\": " << fingerCurl << ",\n"
+        << "  \"wrist_twist\": " << wristTwist << ",\n"
+        << "  \"wrist_flexion\": " << wristFlexion << ",\n"
+        << "  \"wrist_deviation\": " << wristDeviation << ",\n"
+        << "  \"hand_span\": " << handSpan << ",\n"
+        << "  \"hand_tip_distance\": " << handTipDistance << ",\n"
+        << "  \"hand_valid\": " << (handValid ? "true" : "false") << "\n"
+        << "}\n";
+}
+
 void saveRecordingToJSON(const vector<BiometricFrame>& data, int patientId, const string& suffix) {
     ensureJsonDataDirs();
-    fs::path filename = jsonDataDir() / ("patient_" + to_string(patientId) + "_" + suffix + ".json");
+    fs::path filename = jsonDataDir() / ("subject_" + to_string(patientId) + "_" + suffix + ".json");
     ofstream jsonFile(filename);
     if (!jsonFile.is_open()) {
         cerr << "[ERROR] Could not write JSON: " << filename << "\n";
@@ -1515,6 +1043,14 @@ void saveRecordingToJSON(const vector<BiometricFrame>& data, int patientId, cons
 
     jsonFile << "[\n";
     for (size_t i = 0; i < data.size(); i++) {
+        double handSpan = calculateHandSpan(data[i].handLandmarks3D);
+        double handTipDistance = calculateHandTipDistance(data[i].handLandmarks3D);
+        double fingerChainLength = calculateFingerChainLength(data[i].handLandmarks3D);
+        double fingerCurl = calculateFingerCurl(data[i].handLandmarks3D);
+        double wristTwist = calculateWristTwistProxy(data[i].handLandmarks3D);
+        double wristFlexion = calculateWristFlexionProxy(data[i].handLandmarks3D);
+        double wristDeviation = calculateWristDeviationProxy(data[i].handLandmarks3D);
+        double wristUpperArmDistance = calculateWristUpperArmDistance(data[i].armLandmarks3D);
         jsonFile << " {\n"
             << " \"time\": " << data[i].timestamp << ",\n"
             << " \"upper_arm_length\": " << data[i].upperArmLength << ",\n"
@@ -1523,7 +1059,15 @@ void saveRecordingToJSON(const vector<BiometricFrame>& data, int patientId, cons
             << " \"shoulder_flexion\": " << data[i].shoulderFlexionAngle << ",\n"
             << " \"wrist_velocity\": " << data[i].wristVelocity << ",\n"
             << " \"wrist_acceleration\": " << data[i].wristAcceleration << ",\n"
-            << " \"wrist_jerk\": " << data[i].wristJerk << ",\n";
+            << " \"wrist_jerk\": " << data[i].wristJerk << ",\n"
+            << " \"hand_span\": " << handSpan << ",\n"
+            << " \"hand_tip_distance\": " << handTipDistance << ",\n"
+            << " \"finger_chain_length\": " << fingerChainLength << ",\n"
+            << " \"finger_curl\": " << fingerCurl << ",\n"
+            << " \"wrist_twist\": " << wristTwist << ",\n"
+            << " \"wrist_flexion\": " << wristFlexion << ",\n"
+            << " \"wrist_deviation\": " << wristDeviation << ",\n"
+            << " \"wrist_upper_arm_distance\": " << wristUpperArmDistance << ",\n";
 
         jsonFile << " \"arm_landmarks_3d\": [";
         for (size_t j = 0; j < data[i].armLandmarks3D.size(); j++) {
@@ -1583,7 +1127,7 @@ static string readWholeFile(const fs::path& path) {
     return buffer.str();
 }
 
-static double parseJsonFieldFromText(const string& text, const string& key, double fallback = 0.0) {
+static double parseJsonFieldFromText(const string& text, const string& key, double fallback) {
     size_t pos = text.find("\"" + key + "\":");
     if (pos == string::npos) return fallback;
 
@@ -1709,11 +1253,32 @@ static GAJointRange parseGAJointRange(const string& profileText, const string& j
     return range;
 }
 
+static int idFromSubjectOrPatientFilename(const string& fname) {
+    size_t u1 = fname.find('_');
+    size_t u2 = fname.find('_', u1 + 1);
+    if (u1 == string::npos || u2 == string::npos) return -1;
+    try {
+        return stoi(fname.substr(u1 + 1, u2 - u1 - 1));
+    } catch (...) {
+        return -1;
+    }
+}
+
+static bool isSubjectOrPatientJsonName(const string& fname) {
+    return fname.rfind("subject_", 0) == 0 || fname.rfind("patient_", 0) == 0;
+}
+
 static string movementNameFromGAFilename(const fs::path& path, int patientId) {
     string stem = path.stem().string();
-    string prefix = "patient_" + to_string(patientId) + "_";
-    if (stem.rfind(prefix, 0) == 0) {
-        stem = stem.substr(prefix.size());
+    const vector<string> prefixes = {
+        "subject_" + to_string(patientId) + "_",
+        "patient_" + to_string(patientId) + "_"
+    };
+    for (const auto& prefix : prefixes) {
+        if (stem.rfind(prefix, 0) == 0) {
+            stem = stem.substr(prefix.size());
+            break;
+        }
     }
 
     const vector<string> removable = {"_profile", "profile_", "ga_", "_ga"};
@@ -1743,7 +1308,7 @@ static vector<fs::path> findGAProfileJsonFiles() {
         for (const auto& entry : fs::directory_iterator(dir, ec)) {
             if (ec || !entry.is_regular_file()) continue;
             string fname = entry.path().filename().string();
-            if (fname.rfind("patient_", 0) == 0 &&
+            if (isSubjectOrPatientJsonName(fname) &&
                 fname.find("profile") != string::npos &&
                 entry.path().extension() == ".json") {
                 files.push_back(entry.path());
@@ -1758,17 +1323,14 @@ static vector<GAMovementProfile> loadGAMovementProfiles() {
 
     for (const auto& path : findGAProfileJsonFiles()) {
         string fname = path.filename().string();
-        size_t u1 = fname.find('_');
-        size_t u2 = fname.find('_', u1 + 1);
-        if (u1 == string::npos || u2 == string::npos) continue;
-
-        int pId = -1;
-        try { pId = stoi(fname.substr(u1 + 1, u2 - u1 - 1)); } catch (...) { continue; }
+        int pId = idFromSubjectOrPatientFilename(fname);
+        if (pId <= 0) continue;
 
         string text = readWholeFile(path);
         if (text.empty()) continue;
 
-        pId = static_cast<int>(parseJsonFieldFromText(text, "patient_id", pId));
+        pId = static_cast<int>(parseJsonFieldFromText(text, "subject_id",
+            parseJsonFieldFromText(text, "patient_id", pId)));
 
         auto addProfile = [&](const string& movementName, const string& movementBlock) {
             string profileBlock = extractJsonObjectForKey(movementBlock, "profile");
@@ -1852,7 +1414,7 @@ static vector<fs::path> findPatientJsonFiles() {
             if (!entry.is_regular_file()) continue;
             string fname = entry.path().filename().string();
             if (fname.find("_partial") != string::npos) continue;
-            if (fname.rfind("patient_", 0) == 0 && entry.path().extension() == ".json") {
+            if (isSubjectOrPatientJsonName(fname) && entry.path().extension() == ".json") {
                 files.push_back(entry.path());
             }
         }
@@ -1878,12 +1440,8 @@ static vector<MovementReferenceProfile> loadMovementReferenceProfiles() {
         string movementName = baseMovementNameFromFilename(fname);
         if (movementName.empty()) continue;
 
-        size_t u1 = fname.find('_');
-        size_t u2 = fname.find('_', u1 + 1);
-        if (u1 == string::npos || u2 == string::npos) continue;
-
-        int pId = -1;
-        try { pId = stoi(fname.substr(u1 + 1, u2 - u1 - 1)); } catch (...) { continue; }
+        int pId = idFromSubjectOrPatientFilename(fname);
+        if (pId <= 0) continue;
 
         ifstream jsonFile(path);
         if (!jsonFile.is_open()) continue;
@@ -1893,11 +1451,22 @@ static vector<MovementReferenceProfile> loadMovementReferenceProfiles() {
         fileProfile.movementName = movementName;
         fileProfile.minShoulderFlexion = std::numeric_limits<double>::max();
         fileProfile.minElbowFlexion = std::numeric_limits<double>::max();
+        fileProfile.minHandSpan = std::numeric_limits<double>::max();
+        fileProfile.minHandTipDistance = std::numeric_limits<double>::max();
+        fileProfile.minFingerCurl = std::numeric_limits<double>::max();
+        fileProfile.minWristTwist = std::numeric_limits<double>::max();
+        fileProfile.minWristUpperArmDistance = std::numeric_limits<double>::max();
         fileProfile.maxShoulderFlexion = -std::numeric_limits<double>::max();
         fileProfile.maxElbowFlexion = -std::numeric_limits<double>::max();
+        fileProfile.maxHandSpan = -std::numeric_limits<double>::max();
+        fileProfile.maxHandTipDistance = -std::numeric_limits<double>::max();
+        fileProfile.maxFingerCurl = -std::numeric_limits<double>::max();
+        fileProfile.maxWristTwist = -std::numeric_limits<double>::max();
+        fileProfile.maxWristUpperArmDistance = -std::numeric_limits<double>::max();
 
         double tUal = 0.0, tFl = 0.0, tShoulder = 0.0, tElbow = 0.0, tVel = 0.0, tAbsJerk = 0.0;
-        int frames = 0, velocitySamples = 0, jerkSamples = 0;
+        double tHandSpan = 0.0, tHandTipDistance = 0.0, tFingerCurl = 0.0, tWristTwist = 0.0, tWristUpperArmDistance = 0.0;
+        int frames = 0, velocitySamples = 0, jerkSamples = 0, handSamples = 0;
 
         string line;
         while (getline(jsonFile, line)) {
@@ -1922,6 +1491,40 @@ static vector<MovementReferenceProfile> loadMovementReferenceProfiles() {
                 tVel += val;
                 velocitySamples++;
             }
+            double handSpan = parseJsonField(line, "hand_span");
+            double handTipDistance = parseJsonField(line, "hand_tip_distance");
+            double fingerCurl = parseJsonField(line, "finger_curl");
+            double wristTwist = parseJsonField(line, "wrist_twist");
+            double wristUpperArmDistance = parseJsonField(line, "wrist_upper_arm_distance");
+            if (handSpan <= 0.0 || handTipDistance <= 0.0) {
+                vector<Point3D> handPoints = parsePointArrayFromLine(line, "hand_landmarks_3d");
+                if (handSpan <= 0.0) handSpan = calculateHandSpan(handPoints);
+                if (handTipDistance <= 0.0) handTipDistance = calculateHandTipDistance(handPoints);
+                if (fingerCurl <= 0.0) fingerCurl = calculateFingerCurl(handPoints);
+                if (wristTwist <= 0.0) wristTwist = calculateWristTwistProxy(handPoints);
+            }
+            if (wristUpperArmDistance <= 0.0) {
+                vector<Point3D> armPoints = parsePointArrayFromLine(line, "arm_landmarks_3d");
+                wristUpperArmDistance = calculateWristUpperArmDistance(armPoints);
+            }
+            if (handSpan > 0.0 && handTipDistance > 0.0) {
+                tHandSpan += handSpan;
+                tHandTipDistance += handTipDistance;
+                tFingerCurl += std::max(0.0, fingerCurl);
+                tWristTwist += std::max(0.0, wristTwist);
+                tWristUpperArmDistance += std::max(0.0, wristUpperArmDistance);
+                fileProfile.minHandSpan = std::min(fileProfile.minHandSpan, handSpan);
+                fileProfile.maxHandSpan = std::max(fileProfile.maxHandSpan, handSpan);
+                fileProfile.minHandTipDistance = std::min(fileProfile.minHandTipDistance, handTipDistance);
+                fileProfile.maxHandTipDistance = std::max(fileProfile.maxHandTipDistance, handTipDistance);
+                fileProfile.minFingerCurl = std::min(fileProfile.minFingerCurl, std::max(0.0, fingerCurl));
+                fileProfile.maxFingerCurl = std::max(fileProfile.maxFingerCurl, std::max(0.0, fingerCurl));
+                fileProfile.minWristTwist = std::min(fileProfile.minWristTwist, std::max(0.0, wristTwist));
+                fileProfile.maxWristTwist = std::max(fileProfile.maxWristTwist, std::max(0.0, wristTwist));
+                fileProfile.minWristUpperArmDistance = std::min(fileProfile.minWristUpperArmDistance, std::max(0.0, wristUpperArmDistance));
+                fileProfile.maxWristUpperArmDistance = std::max(fileProfile.maxWristUpperArmDistance, std::max(0.0, wristUpperArmDistance));
+                handSamples++;
+            }
             size_t jPos = line.find("\"wrist_jerk\":");
             if (jPos != string::npos) {
                 try {
@@ -1941,10 +1544,26 @@ static vector<MovementReferenceProfile> loadMovementReferenceProfiles() {
         fileProfile.averageElbowFlexion = tElbow / frames;
         fileProfile.averageWristVelocity = velocitySamples > 0 ? tVel / velocitySamples : 0.0;
         fileProfile.averageAbsJerk = jerkSamples > 0 ? tAbsJerk / jerkSamples : 0.0;
+        fileProfile.averageHandSpan = handSamples > 0 ? tHandSpan / handSamples : 0.0;
+        fileProfile.averageHandTipDistance = handSamples > 0 ? tHandTipDistance / handSamples : 0.0;
+        fileProfile.averageFingerCurl = handSamples > 0 ? tFingerCurl / handSamples : 0.0;
+        fileProfile.averageWristTwist = handSamples > 0 ? tWristTwist / handSamples : 0.0;
+        fileProfile.averageWristUpperArmDistance = handSamples > 0 ? tWristUpperArmDistance / handSamples : 0.0;
+        fileProfile.handSampleCount = handSamples;
         if (fileProfile.minShoulderFlexion == std::numeric_limits<double>::max()) fileProfile.minShoulderFlexion = fileProfile.averageShoulderFlexion;
         if (fileProfile.minElbowFlexion == std::numeric_limits<double>::max()) fileProfile.minElbowFlexion = fileProfile.averageElbowFlexion;
+        if (fileProfile.minHandSpan == std::numeric_limits<double>::max()) fileProfile.minHandSpan = fileProfile.averageHandSpan;
+        if (fileProfile.minHandTipDistance == std::numeric_limits<double>::max()) fileProfile.minHandTipDistance = fileProfile.averageHandTipDistance;
+        if (fileProfile.minFingerCurl == std::numeric_limits<double>::max()) fileProfile.minFingerCurl = fileProfile.averageFingerCurl;
+        if (fileProfile.minWristTwist == std::numeric_limits<double>::max()) fileProfile.minWristTwist = fileProfile.averageWristTwist;
+        if (fileProfile.minWristUpperArmDistance == std::numeric_limits<double>::max()) fileProfile.minWristUpperArmDistance = fileProfile.averageWristUpperArmDistance;
         if (fileProfile.maxShoulderFlexion == -std::numeric_limits<double>::max()) fileProfile.maxShoulderFlexion = fileProfile.averageShoulderFlexion;
         if (fileProfile.maxElbowFlexion == -std::numeric_limits<double>::max()) fileProfile.maxElbowFlexion = fileProfile.averageElbowFlexion;
+        if (fileProfile.maxHandSpan == -std::numeric_limits<double>::max()) fileProfile.maxHandSpan = fileProfile.averageHandSpan;
+        if (fileProfile.maxHandTipDistance == -std::numeric_limits<double>::max()) fileProfile.maxHandTipDistance = fileProfile.averageHandTipDistance;
+        if (fileProfile.maxFingerCurl == -std::numeric_limits<double>::max()) fileProfile.maxFingerCurl = fileProfile.averageFingerCurl;
+        if (fileProfile.maxWristTwist == -std::numeric_limits<double>::max()) fileProfile.maxWristTwist = fileProfile.averageWristTwist;
+        if (fileProfile.maxWristUpperArmDistance == -std::numeric_limits<double>::max()) fileProfile.maxWristUpperArmDistance = fileProfile.averageWristUpperArmDistance;
 
         auto key = make_pair(pId, movementName);
         auto it = mergedProfiles.find(key);
@@ -1967,6 +1586,30 @@ static vector<MovementReferenceProfile> loadMovementReferenceProfiles() {
             (merged.averageWristVelocity * merged.sampleCount + fileProfile.averageWristVelocity * fileProfile.sampleCount) / totalSamples;
         merged.averageAbsJerk =
             (merged.averageAbsJerk * merged.sampleCount + fileProfile.averageAbsJerk * fileProfile.sampleCount) / totalSamples;
+        int totalHandSamples = merged.handSampleCount + fileProfile.handSampleCount;
+        if (totalHandSamples > 0) {
+            merged.averageHandSpan =
+                (merged.averageHandSpan * merged.handSampleCount + fileProfile.averageHandSpan * fileProfile.handSampleCount) / totalHandSamples;
+            merged.averageHandTipDistance =
+                (merged.averageHandTipDistance * merged.handSampleCount + fileProfile.averageHandTipDistance * fileProfile.handSampleCount) / totalHandSamples;
+            merged.averageFingerCurl =
+                (merged.averageFingerCurl * merged.handSampleCount + fileProfile.averageFingerCurl * fileProfile.handSampleCount) / totalHandSamples;
+            merged.averageWristTwist =
+                (merged.averageWristTwist * merged.handSampleCount + fileProfile.averageWristTwist * fileProfile.handSampleCount) / totalHandSamples;
+            merged.averageWristUpperArmDistance =
+                (merged.averageWristUpperArmDistance * merged.handSampleCount + fileProfile.averageWristUpperArmDistance * fileProfile.handSampleCount) / totalHandSamples;
+            merged.minHandSpan = merged.handSampleCount > 0 ? std::min(merged.minHandSpan, fileProfile.minHandSpan) : fileProfile.minHandSpan;
+            merged.maxHandSpan = merged.handSampleCount > 0 ? std::max(merged.maxHandSpan, fileProfile.maxHandSpan) : fileProfile.maxHandSpan;
+            merged.minHandTipDistance = merged.handSampleCount > 0 ? std::min(merged.minHandTipDistance, fileProfile.minHandTipDistance) : fileProfile.minHandTipDistance;
+            merged.maxHandTipDistance = merged.handSampleCount > 0 ? std::max(merged.maxHandTipDistance, fileProfile.maxHandTipDistance) : fileProfile.maxHandTipDistance;
+            merged.minFingerCurl = merged.handSampleCount > 0 ? std::min(merged.minFingerCurl, fileProfile.minFingerCurl) : fileProfile.minFingerCurl;
+            merged.maxFingerCurl = merged.handSampleCount > 0 ? std::max(merged.maxFingerCurl, fileProfile.maxFingerCurl) : fileProfile.maxFingerCurl;
+            merged.minWristTwist = merged.handSampleCount > 0 ? std::min(merged.minWristTwist, fileProfile.minWristTwist) : fileProfile.minWristTwist;
+            merged.maxWristTwist = merged.handSampleCount > 0 ? std::max(merged.maxWristTwist, fileProfile.maxWristTwist) : fileProfile.maxWristTwist;
+            merged.minWristUpperArmDistance = merged.handSampleCount > 0 ? std::min(merged.minWristUpperArmDistance, fileProfile.minWristUpperArmDistance) : fileProfile.minWristUpperArmDistance;
+            merged.maxWristUpperArmDistance = merged.handSampleCount > 0 ? std::max(merged.maxWristUpperArmDistance, fileProfile.maxWristUpperArmDistance) : fileProfile.maxWristUpperArmDistance;
+            merged.handSampleCount = totalHandSamples;
+        }
         merged.minShoulderFlexion = std::min(merged.minShoulderFlexion, fileProfile.minShoulderFlexion);
         merged.maxShoulderFlexion = std::max(merged.maxShoulderFlexion, fileProfile.maxShoulderFlexion);
         merged.minElbowFlexion = std::min(merged.minElbowFlexion, fileProfile.minElbowFlexion);
@@ -1987,21 +1630,19 @@ vector<PatientProfile> loadAllPatientProfiles() {
     vector<PatientProfile> profiles;
     for (const auto& path : findPatientJsonFiles()) {
         string fname = path.filename().string();
-        size_t u1 = fname.find('_');
-        size_t u2 = fname.find('_', u1 + 1);
-        if (u1 == string::npos || u2 == string::npos) continue;
-
-        int pId = -1;
-        try { pId = stoi(fname.substr(u1 + 1, u2 - u1 - 1)); } catch (...) { continue; }
+        int pId = idFromSubjectOrPatientFilename(fname);
+        if (pId <= 0) continue;
 
         ifstream jsonFile(path);
         if (!jsonFile.is_open()) continue;
 
         double tUal = 0, tFl = 0, tElbow = 0, tAbsJerk = 0, tVel = 0, tShoulderWidth = 0;
+        double tHandSpan = 0.0, tHandTipDistance = 0.0, tFingerChainLength = 0.0;
         int frames = 0;
         int jerkSamples = 0;
         int velocitySamples = 0;
         int shoulderWidthSamples = 0;
+        int handSamples = 0;
         string line;
         while (getline(jsonFile, line)) {
             double val;
@@ -2030,6 +1671,21 @@ vector<PatientProfile> loadAllPatientProfiles() {
                     }
                 }
             }
+            double handSpan = parseJsonField(line, "hand_span");
+            double handTipDistance = parseJsonField(line, "hand_tip_distance");
+            double fingerChainLength = parseJsonField(line, "finger_chain_length");
+            if (handSpan <= 0.0 || handTipDistance <= 0.0 || fingerChainLength <= 0.0) {
+                vector<Point3D> handPoints = parsePointArrayFromLine(line, "hand_landmarks_3d");
+                if (handSpan <= 0.0) handSpan = calculateHandSpan(handPoints);
+                if (handTipDistance <= 0.0) handTipDistance = calculateHandTipDistance(handPoints);
+                if (fingerChainLength <= 0.0) fingerChainLength = calculateFingerChainLength(handPoints);
+            }
+            if (handSpan > 0.0 && handTipDistance > 0.0) {
+                tHandSpan += handSpan;
+                tHandTipDistance += handTipDistance;
+                tFingerChainLength += std::max(0.0, fingerChainLength);
+                handSamples++;
+            }
         }
         if (frames == 0) continue;
 
@@ -2042,11 +1698,15 @@ vector<PatientProfile> loadAllPatientProfiles() {
             avgForearm > 0.0 ? avgUpperArm / avgForearm : 0.0,
             avgUpperArm + avgForearm,
             shoulderWidthSamples > 0 ? tShoulderWidth / shoulderWidthSamples : 0.0,
+            handSamples > 0 ? tHandSpan / handSamples : 0.0,
+            handSamples > 0 ? tHandTipDistance / handSamples : 0.0,
+            handSamples > 0 ? tFingerChainLength / handSamples : 0.0,
             tElbow / frames,
             jerkSamples > 0 ? tAbsJerk / jerkSamples : 0.0,
             velocitySamples > 0 ? tVel / velocitySamples : 0.0,
             frames,
-            shoulderWidthSamples
+            shoulderWidthSamples,
+            handSamples
         };
 
         bool found = false;
@@ -2067,6 +1727,16 @@ vector<PatientProfile> loadAllPatientProfiles() {
                         (p.averageShoulderWidth * p.shoulderWidthSampleCount + fileProfile.averageShoulderWidth * fileProfile.shoulderWidthSampleCount) / totalShoulderWidthSamples;
                     p.shoulderWidthSampleCount = totalShoulderWidthSamples;
                 }
+                int totalHandSamples = p.handSampleCount + fileProfile.handSampleCount;
+                if (totalHandSamples > 0) {
+                    p.averageHandSpan =
+                        (p.averageHandSpan * p.handSampleCount + fileProfile.averageHandSpan * fileProfile.handSampleCount) / totalHandSamples;
+                    p.averageHandTipDistance =
+                        (p.averageHandTipDistance * p.handSampleCount + fileProfile.averageHandTipDistance * fileProfile.handSampleCount) / totalHandSamples;
+                    p.averageFingerChainLength =
+                        (p.averageFingerChainLength * p.handSampleCount + fileProfile.averageFingerChainLength * fileProfile.handSampleCount) / totalHandSamples;
+                    p.handSampleCount = totalHandSamples;
+                }
                 p.averageElbowAngle =
                     (p.averageElbowAngle * p.sampleCount + fileProfile.averageElbowAngle * fileProfile.sampleCount) / totalSamples;
                 p.averageAbsJerk =
@@ -2080,13 +1750,16 @@ vector<PatientProfile> loadAllPatientProfiles() {
         }
         if (!found) profiles.push_back(fileProfile);
     }
-    cout << "[OK] Loaded " << profiles.size() << " patient profiles from JSON.\n";
+    cout << "[OK] Loaded " << profiles.size() << " subject profiles from JSON.\n";
     return profiles;
 }
 
 int identifyPatientFromBiometrics(double uArm,
     double fArm,
     double shoulderWidth,
+    double handSpan,
+    double handTipDistance,
+    double fingerChainLength,
     double elbowAngle,
     double wristVelocity,
     double absJerk,
@@ -2112,8 +1785,19 @@ int identifyPatientFromBiometrics(double uArm,
         if (shoulderWidth > 0.0 && p.averageShoulderWidth > 0.0 && p.shoulderWidthSampleCount >= 10) {
             shoulderScore = 0.75 * abs(shoulderWidth - p.averageShoulderWidth);
         }
+        double handIdentityScore = 0.0;
+        if (handSpan > 0.0 && handTipDistance > 0.0 &&
+            p.averageHandSpan > 0.0 && p.averageHandTipDistance > 0.0 &&
+            p.handSampleCount >= 10) {
+            handIdentityScore =
+                0.35 * abs(handSpan - p.averageHandSpan) +
+                0.28 * abs(handTipDistance - p.averageHandTipDistance);
+            if (fingerChainLength > 0.0 && p.averageFingerChainLength > 0.0) {
+                handIdentityScore += 0.65 * abs(fingerChainLength - p.averageFingerChainLength);
+            }
+        }
 
-        double identityScore = armLengthScore + ratioScore + totalArmScore + shoulderScore;
+        double identityScore = armLengthScore + ratioScore + totalArmScore + shoulderScore + handIdentityScore;
         double elbowTieScore = 0.20 * abs(elbowAngle - p.averageElbowAngle);
         double velocityTieScore = p.averageWristVelocity > 0.0
             ? 0.02 * abs(wristVelocity - p.averageWristVelocity)
@@ -2219,8 +1903,13 @@ static void updateLiveMovementWindow(deque<LiveMovementSample>& window,
     double shoulderFlexion,
     double elbowFlexion,
     double wristVelocity,
-    double absJerk) {
-    window.push_back({timestamp, shoulderFlexion, elbowFlexion, wristVelocity, absJerk});
+    double absJerk,
+    double handSpan,
+    double handTipDistance,
+    double fingerCurl,
+    double wristTwist,
+    double wristUpperArmDistance) {
+    window.push_back({timestamp, shoulderFlexion, elbowFlexion, wristVelocity, absJerk, handSpan, handTipDistance, fingerCurl, wristTwist, wristUpperArmDistance});
     while (!window.empty() && timestamp - window.front().timestamp > LIVE_MOVEMENT_WINDOW_SECONDS) {
         window.pop_front();
     }
@@ -2231,12 +1920,29 @@ static LiveMovementFeatures summarizeLiveMovementWindow(const deque<LiveMovement
     if (window.empty()) return features;
 
     features.sampleCount = static_cast<int>(window.size());
+    features.firstElbowFlexion = window.front().elbowFlexion;
     features.latestShoulderFlexion = window.back().shoulderFlexion;
     features.latestElbowFlexion = window.back().elbowFlexion;
+    features.firstFingerCurl = window.front().fingerCurl;
+    features.latestFingerCurl = window.back().fingerCurl;
+    features.firstWristTwist = window.front().wristTwist;
+    features.latestWristTwist = window.back().wristTwist;
+    features.firstWristUpperArmDistance = window.front().wristUpperArmDistance;
+    features.latestWristUpperArmDistance = window.back().wristUpperArmDistance;
     features.minShoulderFlexion = std::numeric_limits<double>::max();
     features.minElbowFlexion = std::numeric_limits<double>::max();
     features.maxShoulderFlexion = -std::numeric_limits<double>::max();
     features.maxElbowFlexion = -std::numeric_limits<double>::max();
+    features.minHandSpan = std::numeric_limits<double>::max();
+    features.minHandTipDistance = std::numeric_limits<double>::max();
+    features.minFingerCurl = std::numeric_limits<double>::max();
+    features.minWristTwist = std::numeric_limits<double>::max();
+    features.minWristUpperArmDistance = std::numeric_limits<double>::max();
+    features.maxHandSpan = -std::numeric_limits<double>::max();
+    features.maxHandTipDistance = -std::numeric_limits<double>::max();
+    features.maxFingerCurl = -std::numeric_limits<double>::max();
+    features.maxWristTwist = -std::numeric_limits<double>::max();
+    features.maxWristUpperArmDistance = -std::numeric_limits<double>::max();
 
     for (const auto& sample : window) {
         features.averageShoulderFlexion += sample.shoulderFlexion;
@@ -2247,12 +1953,48 @@ static LiveMovementFeatures summarizeLiveMovementWindow(const deque<LiveMovement
         features.maxShoulderFlexion = std::max(features.maxShoulderFlexion, sample.shoulderFlexion);
         features.minElbowFlexion = std::min(features.minElbowFlexion, sample.elbowFlexion);
         features.maxElbowFlexion = std::max(features.maxElbowFlexion, sample.elbowFlexion);
+        if (sample.handSpan > 0.0 && sample.handTipDistance > 0.0) {
+            features.averageHandSpan += sample.handSpan;
+            features.averageHandTipDistance += sample.handTipDistance;
+            features.averageFingerCurl += std::max(0.0, sample.fingerCurl);
+            features.averageWristTwist += std::max(0.0, sample.wristTwist);
+            features.averageWristUpperArmDistance += std::max(0.0, sample.wristUpperArmDistance);
+            features.minHandSpan = std::min(features.minHandSpan, sample.handSpan);
+            features.maxHandSpan = std::max(features.maxHandSpan, sample.handSpan);
+            features.minHandTipDistance = std::min(features.minHandTipDistance, sample.handTipDistance);
+            features.maxHandTipDistance = std::max(features.maxHandTipDistance, sample.handTipDistance);
+            features.minFingerCurl = std::min(features.minFingerCurl, std::max(0.0, sample.fingerCurl));
+            features.maxFingerCurl = std::max(features.maxFingerCurl, std::max(0.0, sample.fingerCurl));
+            features.minWristTwist = std::min(features.minWristTwist, std::max(0.0, sample.wristTwist));
+            features.maxWristTwist = std::max(features.maxWristTwist, std::max(0.0, sample.wristTwist));
+            features.minWristUpperArmDistance = std::min(features.minWristUpperArmDistance, std::max(0.0, sample.wristUpperArmDistance));
+            features.maxWristUpperArmDistance = std::max(features.maxWristUpperArmDistance, std::max(0.0, sample.wristUpperArmDistance));
+            features.handSampleCount++;
+        }
     }
 
     features.averageShoulderFlexion /= features.sampleCount;
     features.averageElbowFlexion /= features.sampleCount;
     features.averageWristVelocity /= features.sampleCount;
     features.averageAbsJerk /= features.sampleCount;
+    if (features.handSampleCount > 0) {
+        features.averageHandSpan /= features.handSampleCount;
+        features.averageHandTipDistance /= features.handSampleCount;
+        features.averageFingerCurl /= features.handSampleCount;
+        features.averageWristTwist /= features.handSampleCount;
+        features.averageWristUpperArmDistance /= features.handSampleCount;
+    } else {
+        features.minHandSpan = 0.0;
+        features.maxHandSpan = 0.0;
+        features.minHandTipDistance = 0.0;
+        features.maxHandTipDistance = 0.0;
+        features.minFingerCurl = 0.0;
+        features.maxFingerCurl = 0.0;
+        features.minWristTwist = 0.0;
+        features.maxWristTwist = 0.0;
+        features.minWristUpperArmDistance = 0.0;
+        features.maxWristUpperArmDistance = 0.0;
+    }
     return features;
 }
 
@@ -2264,6 +2006,18 @@ static double scoreLiveMovementAgainstReference(const LiveMovementFeatures& live
     double refShoulderRange = reference.maxShoulderFlexion - reference.minShoulderFlexion;
     double liveElbowRange = live.maxElbowFlexion - live.minElbowFlexion;
     double refElbowRange = reference.maxElbowFlexion - reference.minElbowFlexion;
+    double liveFingerCurlRange = live.maxFingerCurl - live.minFingerCurl;
+    double refFingerCurlRange = reference.maxFingerCurl - reference.minFingerCurl;
+    double liveWristTwistRange = live.maxWristTwist - live.minWristTwist;
+    double refWristTwistRange = reference.maxWristTwist - reference.minWristTwist;
+    bool handGestureVisible = live.handSampleCount >= 3 && reference.handSampleCount > 0;
+    double liveWristUpperArmRange = live.maxWristUpperArmDistance - live.minWristUpperArmDistance;
+    bool armTravelStrong = liveElbowRange >= 30.0 || liveShoulderRange >= 20.0 || liveWristUpperArmRange >= 40.0;
+    bool armMostlyStill = liveElbowRange < 32.0 && liveShoulderRange < 22.0 && liveWristUpperArmRange < 55.0;
+    bool fingerMotion = handGestureVisible && liveFingerCurlRange >= 8.0;
+    bool strongFingerMotion = handGestureVisible && liveFingerCurlRange >= 14.0;
+    bool wristMotion = handGestureVisible && liveWristTwistRange >= 10.0;
+    bool strongWristMotion = handGestureVisible && liveWristTwistRange >= 18.0;
     double shoulderRangePenalty = 0.0;
     if (live.latestShoulderFlexion < reference.minShoulderFlexion) {
         shoulderRangePenalty = reference.minShoulderFlexion - live.latestShoulderFlexion;
@@ -2271,15 +2025,86 @@ static double scoreLiveMovementAgainstReference(const LiveMovementFeatures& live
         shoulderRangePenalty = live.latestShoulderFlexion - reference.maxShoulderFlexion;
     }
 
-    return
+    double score =
         2.4 * abs(live.averageShoulderFlexion - reference.averageShoulderFlexion) +
         1.0 * abs(live.maxShoulderFlexion - reference.maxShoulderFlexion) +
         0.55 * abs(liveShoulderRange - refShoulderRange) +
         1.0 * shoulderRangePenalty +
-        0.45 * abs(live.averageElbowFlexion - reference.averageElbowFlexion) +
-        0.20 * abs(liveElbowRange - refElbowRange) +
+        0.55 * abs(live.averageElbowFlexion - reference.averageElbowFlexion) +
+        0.28 * abs(liveElbowRange - refElbowRange) +
         0.006 * abs(live.averageWristVelocity - reference.averageWristVelocity) +
         1.0 * abs(log1p(live.averageAbsJerk) - log1p(reference.averageAbsJerk));
+
+    if (handGestureVisible) {
+        score +=
+            1.15 * abs(live.averageFingerCurl - reference.averageFingerCurl) +
+            0.65 * abs(liveFingerCurlRange - refFingerCurlRange) +
+            0.30 * abs(live.averageWristTwist - reference.averageWristTwist) +
+            0.22 * abs(liveWristTwistRange - refWristTwistRange) +
+            0.08 * abs(live.averageHandTipDistance - reference.averageHandTipDistance) +
+            0.06 * abs(live.averageWristUpperArmDistance - reference.averageWristUpperArmDistance);
+
+        if (reference.movementName == "move3") {
+            // Move 3 is now mainly closing the fingers. Make the finger
+            // pattern matter more for this movement.
+            score +=
+                2.20 * abs(live.averageFingerCurl - reference.averageFingerCurl) +
+                1.80 * abs(liveFingerCurlRange - refFingerCurlRange) +
+                0.45 * abs(live.averageWristTwist - reference.averageWristTwist);
+            if (strongFingerMotion && armMostlyStill) score -= 95.0;
+            else if (fingerMotion && armMostlyStill) score -= 55.0;
+            if (armTravelStrong) score += 60.0;
+            if (strongWristMotion && !fingerMotion) score += 50.0;
+        } else if (reference.movementName == "move2") {
+            // Move 2 is now wrist/forearm rotation and should be chosen when
+            // wrist rotation is really the best
+            // match, not just because the arm pose is similar.
+            score +=
+                2.10 * abs(live.averageWristTwist - reference.averageWristTwist) +
+                1.55 * abs(liveWristTwistRange - refWristTwistRange) +
+                0.35 * abs(live.averageFingerCurl - reference.averageFingerCurl);
+            if (strongWristMotion && armMostlyStill) score -= 95.0;
+            else if (wristMotion && armMostlyStill) score -= 55.0;
+            if (strongFingerMotion && liveFingerCurlRange > refFingerCurlRange + 8.0) score += 45.0;
+            if (armTravelStrong) score += 55.0;
+        } else if (reference.movementName == "move1") {
+            // Move 1 is hand travelling toward the biceps, so arm/hand travel
+            // matters more than finger curl alone.
+            score +=
+                0.32 * abs(live.averageWristUpperArmDistance - reference.averageWristUpperArmDistance) +
+                0.24 * abs(live.averageHandTipDistance - reference.averageHandTipDistance);
+            if (armTravelStrong) score -= 55.0;
+            if (armMostlyStill && (strongFingerMotion || strongWristMotion)) score += 85.0;
+        }
+    }
+
+    return score;
+}
+
+static string classifyMovementByExerciseDefinition(const LiveMovementFeatures& live) {
+    if (live.sampleCount < LIVE_MOVEMENT_MIN_SAMPLES || live.handSampleCount < 3) return "";
+
+    double wristUpperArmRange = live.maxWristUpperArmDistance - live.minWristUpperArmDistance;
+    double fingerCurlRange = live.maxFingerCurl - live.minFingerCurl;
+    double wristTwistRange = live.maxWristTwist - live.minWristTwist;
+    double wristMovedTowardUpperArm = live.firstWristUpperArmDistance - live.latestWristUpperArmDistance;
+    double elbowBentMore = live.firstElbowFlexion - live.latestElbowFlexion;
+
+    bool handMovedToBiceps =
+        wristMovedTowardUpperArm > 45.0 &&
+        (elbowBentMore > 18.0 || wristUpperArmRange > 80.0);
+    bool fingersClosed =
+        fingerCurlRange > 35.0 &&
+        wristMovedTowardUpperArm < 35.0;
+    bool wristRotated =
+        wristTwistRange > 45.0 &&
+        wristMovedTowardUpperArm < 35.0;
+
+    if (handMovedToBiceps) return "move1";
+    if (wristRotated && fingerCurlRange < 45.0) return "move2";
+    if (fingersClosed) return "move3";
+    if (wristRotated) return "move2";
+    return "";
 }
 
 static const MovementReferenceProfile* selectActiveMovementReference(
@@ -2287,21 +2112,42 @@ static const MovementReferenceProfile* selectActiveMovementReference(
     int patientId,
     const LiveMovementFeatures& live,
     double* bestScoreOut = nullptr) {
+    if (live.sampleCount < LIVE_MOVEMENT_MIN_SAMPLES) {
+        if (bestScoreOut) *bestScoreOut = std::numeric_limits<double>::max();
+        return nullptr;
+    }
+
+    string semanticMovement = classifyMovementByExerciseDefinition(live);
+    if (!semanticMovement.empty()) {
+        for (const auto& profile : movementProfiles) {
+            if (profile.patientId == patientId && profile.movementName == semanticMovement) {
+                if (bestScoreOut) *bestScoreOut = 0.0;
+                return &profile;
+            }
+        }
+    }
+
     const MovementReferenceProfile* best = nullptr;
     double bestScore = std::numeric_limits<double>::max();
+    double secondBestScore = std::numeric_limits<double>::max();
 
     for (const auto& profile : movementProfiles) {
         if (profile.patientId != patientId) continue;
-
         double score = scoreLiveMovementAgainstReference(live, profile);
         if (score < bestScore) {
+            secondBestScore = bestScore;
             bestScore = score;
             best = &profile;
+        } else if (score < secondBestScore) {
+            secondBestScore = score;
         }
     }
 
     if (bestScoreOut) *bestScoreOut = bestScore;
-    if (best && bestScore <= MOVEMENT_REFERENCE_MATCH_THRESHOLD) return best;
+    bool movementIsAmbiguous =
+        std::isfinite(secondBestScore) &&
+        secondBestScore - bestScore < MOVEMENT_REFERENCE_REQUIRED_MARGIN;
+    if (best && bestScore <= MOVEMENT_REFERENCE_MATCH_THRESHOLD && !movementIsAmbiguous) return best;
     return nullptr;
 }
 
@@ -2351,6 +2197,123 @@ static int identifyPatientFromLiveMovementReferences(double uArm,
     return bestId;
 }
 
+static const PatientProfile* findPatientProfile(const vector<PatientProfile>& profiles, int patientId) {
+    for (const auto& profile : profiles) {
+        if (profile.patientId == patientId) return &profile;
+    }
+    return nullptr;
+}
+
+static double scoreLiveBodyAgainstPatient(double uArm,
+    double fArm,
+    double shoulderWidth,
+    double handSpan,
+    double handTipDistance,
+    double fingerChainLength,
+    const PatientProfile& profile) {
+    double armLengthScore =
+        abs(uArm - profile.averageUpperArmLength) +
+        abs(fArm - profile.averageForearmLength);
+    double liveRatio = fArm > 0.0 ? uArm / fArm : 0.0;
+    double ratioScore = 65.0 * abs(liveRatio - profile.averageArmRatio);
+    double totalArmScore = 0.25 * abs((uArm + fArm) - profile.averageTotalArmLength);
+
+    double shoulderScore = 0.0;
+    if (shoulderWidth > 0.0 && profile.averageShoulderWidth > 0.0 && profile.shoulderWidthSampleCount >= 10) {
+        shoulderScore = 0.45 * abs(shoulderWidth - profile.averageShoulderWidth);
+    }
+
+    double handIdentityScore = 0.0;
+    if (handSpan > 0.0 && handTipDistance > 0.0 &&
+        profile.averageHandSpan > 0.0 && profile.averageHandTipDistance > 0.0 &&
+        profile.handSampleCount >= 10) {
+        handIdentityScore =
+            0.35 * abs(handSpan - profile.averageHandSpan) +
+            0.28 * abs(handTipDistance - profile.averageHandTipDistance);
+        if (fingerChainLength > 0.0 && profile.averageFingerChainLength > 0.0) {
+            handIdentityScore += 0.65 * abs(fingerChainLength - profile.averageFingerChainLength);
+        }
+    }
+
+    return armLengthScore + ratioScore + totalArmScore + shoulderScore + handIdentityScore;
+}
+
+static LiveIdentityMovementMatch identifyPatientAndMovementFromTraining(double uArm,
+    double fArm,
+    double shoulderWidth,
+    double handSpan,
+    double handTipDistance,
+    double fingerChainLength,
+    const LiveMovementFeatures& live,
+    const vector<PatientProfile>& patientProfiles,
+    const vector<MovementReferenceProfile>& movementProfiles) {
+    LiveIdentityMovementMatch best;
+    if (live.sampleCount < LIVE_MOVEMENT_MIN_SAMPLES || movementProfiles.empty()) return best;
+
+    struct ScoredTrainingMatch {
+        int patientId = -1;
+        string movementName;
+        double score = std::numeric_limits<double>::max();
+    };
+    vector<ScoredTrainingMatch> scoredMatches;
+
+    for (const auto& movementProfile : movementProfiles) {
+        const PatientProfile* patientProfile = findPatientProfile(patientProfiles, movementProfile.patientId);
+        if (!patientProfile) continue;
+
+        double movementScore = scoreLiveMovementAgainstReference(live, movementProfile);
+        if (!std::isfinite(movementScore)) continue;
+
+        double bodyScore = scoreLiveBodyAgainstPatient(
+            uArm,
+            fArm,
+            shoulderWidth,
+            handSpan,
+            handTipDistance,
+            fingerChainLength,
+            *patientProfile
+        );
+        double combinedScore = bodyScore + 0.65 * movementScore;
+        scoredMatches.push_back({movementProfile.patientId, movementProfile.movementName, combinedScore});
+
+        if (combinedScore < best.score) {
+            best.secondBestScore = best.score;
+            best.score = combinedScore;
+            best.patientId = movementProfile.patientId;
+            best.movementName = movementProfile.movementName;
+        } else if (combinedScore < best.secondBestScore) {
+            best.secondBestScore = combinedScore;
+        }
+    }
+
+    if (best.patientId == -1 || best.score > LIVE_PATIENT_MOVEMENT_MATCH_THRESHOLD) {
+        return best;
+    }
+
+    // Safety rule: identity must be clearly separated from every other subject.
+    // Another movement for the same subject may be close, but another subject may not.
+    for (const auto& candidate : scoredMatches) {
+        if (candidate.patientId == best.patientId && candidate.movementName == best.movementName) continue;
+
+        if (candidate.patientId == best.patientId) {
+            best.nextSameSubjectMovementScore =
+                std::min(best.nextSameSubjectMovementScore, candidate.score);
+        } else {
+            best.nextDifferentSubjectScore =
+                std::min(best.nextDifferentSubjectScore, candidate.score);
+        }
+    }
+
+    bool subjectIsAmbiguous =
+        std::isfinite(best.nextDifferentSubjectScore) &&
+        best.nextDifferentSubjectScore - best.score < LIVE_PATIENT_MOVEMENT_REQUIRED_MARGIN;
+    // Auto-identification must fail closed for identity, but movement ambiguity
+    // should not block identifying the subject. Movement is refined again after
+    // the subject has been locked.
+    best.valid = !subjectIsAmbiguous;
+    return best;
+}
+
 static const GAMovementProfile* findGAProfileForMovement(const vector<GAMovementProfile>& profiles,
     int patientId,
     const string& movementName) {
@@ -2363,12 +2326,17 @@ static const GAMovementProfile* findGAProfileForMovement(const vector<GAMovement
 }
 
 SessionConfig configureSession(int menuChoice, int patientId) {
+    // Menu setup for the two modes:
+    // 1 = record subject training data, 2 = live recognition/replay.
     if (menuChoice == 1) {
-        if (patientId <= 0) return {"", "Invalid patient ID.", false};
-        return {"Training", "Starting CALIBRATION for Patient " + to_string(patientId) + " (Records 18 JSONs)", true};
+        if (patientId <= 0) return {"", "Invalid subject ID.", false};
+        return {"Training", "Starting CALIBRATION for Subject " + to_string(patientId) + " (Records 18 JSONs)", true};
     }
     if (menuChoice == 2) {
-        return {"Live_Tracking", "Starting LIVE TRACKING (Auto-identifies patient)", true};
+        if (patientId > 0) {
+            return {"Live_Tracking", "Starting LIVE TRACKING (Subject locked to " + to_string(patientId) + ")", true};
+        }
+        return {"Live_Tracking", "Starting LIVE TRACKING (Auto-identifies subject)", true};
     }
     return {"", "Invalid choice.", false};
 }
@@ -2405,12 +2373,18 @@ static string firstExistingPath(const vector<string>& paths) {
 int main(int argc, char** argv) {
     string poseModelPath = argc > 1 ? argv[1] : firstExistingPath({
         "pose_landmarker_full.task",
+        "LIMB2-DVA513/Camera_testing/pose_landmarker_full.task",
+        "Camera_testing/pose_landmarker_full.task",
         "Camera_test/pose_landmarker_full.task",
         "pose_landmarker_lite.task",
+        "LIMB2-DVA513/Camera_testing/pose_landmarker_lite.task",
+        "Camera_testing/pose_landmarker_lite.task",
         "Camera_test/pose_landmarker_lite.task"
     });
     string handModelPath = argc > 2 ? argv[2] : firstExistingPath({
         "hand_landmarker.task",
+        "LIMB2-DVA513/Camera_testing/hand_landmarker.task",
+        "Camera_testing/hand_landmarker.task",
         "Camera_test/hand_landmarker.task"
     });
 
@@ -2426,13 +2400,21 @@ int main(int argc, char** argv) {
     int menuChoice = 0, patientId = -1;
     cout << " PROJECT LIMB: VISION SYSTEM STARTUP\n"
         << "  1. Training Phase (Record 18 JSON movements)\n"
-        << "  2. Live Tracking  (Auto-identify patient)\n"
+        << "  2. Live Tracking  (Auto-identify subject)\n"
         << "Select mode: ";
     cin >> menuChoice;
 
     if (menuChoice == 1) {
-        cout << "Enter new Patient ID: ";
+        // Training mode needs a subject ID because the saved JSON files
+        // are used later for subject recognition and GA profiles.
+        cout << "Enter new Subject ID: ";
         cin >> patientId;
+    } else if (menuChoice == 2) {
+        // For demos we can lock the subject ID. 0 means the camera will try
+        // to identify the subject automatically.
+        cout << "Enter Subject ID to lock Live mode (0 = auto-identify): ";
+        cin >> patientId;
+        if (patientId == 0) patientId = -1;
     }
 
     SessionConfig session = configureSession(menuChoice, patientId);
@@ -2499,17 +2481,26 @@ int main(int argc, char** argv) {
     double liveForearmSum = 0.0;
     double liveShoulderWidthSum = 0.0;
     int liveShoulderWidthSamples = 0;
+    double liveHandSpanSum = 0.0;
+    double liveHandTipDistanceSum = 0.0;
+    double liveFingerChainLengthSum = 0.0;
+    int liveHandSamples = 0;
     double liveElbowSum = 0.0;
     double liveVelocitySum = 0.0;
     double liveAbsJerkSum = 0.0;
     double liveBestScore = -1.0;
     int livePatientCandidateId = -1;
+    string livePatientCandidateMovement = "";
     int livePatientCandidateFrames = 0;
     int livePatientSwitchCandidateId = -1;
     int livePatientSwitchCandidateFrames = 0;
     string activeGAMovement = "waiting";
     string activeGAFile = "";
     double activeGAScore = 0.0;
+    int lastBridgePatientId = -1;
+    string lastBridgeMovement = "";
+    double lastBridgeWriteTime = -1000.0;
+    double lastLiveStateWriteTime = -1000.0;
     deque<LiveMovementSample> liveMovementWindow;
     auto resetLiveIdentificationWindow = [&]() {
         liveIdentificationFrames = 0;
@@ -2517,9 +2508,16 @@ int main(int argc, char** argv) {
         liveForearmSum = 0.0;
         liveShoulderWidthSum = 0.0;
         liveShoulderWidthSamples = 0;
+        liveHandSpanSum = 0.0;
+        liveHandTipDistanceSum = 0.0;
+        liveFingerChainLengthSum = 0.0;
+        liveHandSamples = 0;
         liveElbowSum = 0.0;
         liveVelocitySum = 0.0;
         liveAbsJerkSum = 0.0;
+        livePatientCandidateId = -1;
+        livePatientCandidateMovement = "";
+        livePatientCandidateFrames = 0;
     };
 
     vector<KalmanPoint2D> poseKalman(33);
@@ -2681,6 +2679,14 @@ int main(int argc, char** argv) {
                 if (handLandmarks3D.size() == 21) {
                     handLandmarks3D[0] = pWrist;
                 }
+                double curHandSpan = calculateHandSpan(handLandmarks3D);
+                double curHandTipDistance = calculateHandTipDistance(handLandmarks3D);
+                double curFingerChainLength = calculateFingerChainLength(handLandmarks3D);
+                double curFingerCurl = calculateFingerCurl(handLandmarks3D);
+                double curWristTwist = calculateWristTwistProxy(handLandmarks3D);
+                double curWristFlexion = calculateWristFlexionProxy(handLandmarks3D);
+                double curWristDeviation = calculateWristDeviationProxy(handLandmarks3D);
+                double curWristUpperArmDistance = calculateWristUpperArmDistance(pShoulder, pElbow, pWrist);
 
                 if (isPlausibleArmGeometry(pShoulder, pElbow, pWrist)) {
                     vector<NamedPoint3D> armLandmarks3D = {
@@ -2694,6 +2700,14 @@ int main(int argc, char** argv) {
                     double elbowFlexion = KinematicAnalyzer::calculateAngleBetweenThreePoints(pShoulder, pElbow, pWrist);
                     Point3D vTorso = {pShoulder.x, pShoulder.y + TORSO_OFFSET_MM, pShoulder.z};
                     double shoulderFlexion = KinematicAnalyzer::calculateAngleBetweenThreePoints(vTorso, pShoulder, pElbow);
+                    Point2f shoulderPxForLive = posePixels[shoulderId];
+                    Point2f elbowPxForLive = posePixels[elbowId];
+                    double upperArmPixels = norm(elbowPxForLive - shoulderPxForLive);
+                    double shoulderAbduction = 0.0;
+                    if (upperArmPixels > 1.0) {
+                        double sideComponent = (elbowPxForLive.x - shoulderPxForLive.x) / upperArmPixels;
+                        shoulderAbduction = std::asin(std::clamp(sideComponent, -1.0, 1.0)) * 180.0 / M_PI;
+                    }
 
                     double curVel = 0, curAccel = 0, curJerk = 0;
                     if (!isFirstFrame) {
@@ -2711,7 +2725,25 @@ int main(int argc, char** argv) {
                     }
 
                     if (session.sessionType == "Live_Tracking") {
-                        updateLiveMovementWindow(liveMovementWindow, curTimeSecs, shoulderFlexion, elbowFlexion, curVel, abs(curJerk));
+                        updateLiveMovementWindow(liveMovementWindow, curTimeSecs, shoulderFlexion, elbowFlexion, curVel, abs(curJerk), curHandSpan, curHandTipDistance, curFingerCurl, curWristTwist, curWristUpperArmDistance);
+                        if (curTimeSecs - lastLiveStateWriteTime >= 0.05) {
+                            writeLatestLiveStateJSON(
+                                patientId,
+                                curTimeSecs,
+                                shoulderFlexion,
+                                shoulderAbduction,
+                                elbowFlexion,
+                                curVel,
+                                curFingerCurl,
+                                curWristTwist,
+                                curWristFlexion,
+                                curWristDeviation,
+                                curHandSpan,
+                                curHandTipDistance,
+                                handLandmarks3D.size() == 21 && curHandSpan > 0.0
+                            );
+                            lastLiveStateWriteTime = curTimeSecs;
+                        }
                     }
 
                     if (session.sessionType == "Live_Tracking" && patientId == -1) {
@@ -2722,38 +2754,93 @@ int main(int argc, char** argv) {
                             liveShoulderWidthSum += curShoulderWidth;
                             liveShoulderWidthSamples++;
                         }
+                        if (curHandSpan > 0.0 && curHandTipDistance > 0.0) {
+                            liveHandSpanSum += curHandSpan;
+                            liveHandTipDistanceSum += curHandTipDistance;
+                            liveFingerChainLengthSum += std::max(0.0, curFingerChainLength);
+                            liveHandSamples++;
+                        }
                         liveElbowSum += elbowFlexion;
                         liveVelocitySum += curVel;
                         liveAbsJerkSum += abs(curJerk);
 
                         if (liveIdentificationFrames >= LIVE_IDENTIFICATION_MIN_FRAMES) {
-                            int lengthMatchedPatientId = identifyPatientFromBiometrics(
-                                liveUpperArmSum / liveIdentificationFrames,
-                                liveForearmSum / liveIdentificationFrames,
-                                liveShoulderWidthSamples > 0 ? liveShoulderWidthSum / liveShoulderWidthSamples : 0.0,
-                                liveElbowSum / liveIdentificationFrames,
-                                liveVelocitySum / liveIdentificationFrames,
-                                liveAbsJerkSum / liveIdentificationFrames,
+                            double avgUpperArm = liveUpperArmSum / liveIdentificationFrames;
+                            double avgForearm = liveForearmSum / liveIdentificationFrames;
+                            double avgShoulderWidth = liveShoulderWidthSamples > 0 ? liveShoulderWidthSum / liveShoulderWidthSamples : 0.0;
+                            double avgHandSpan = liveHandSamples > 0 ? liveHandSpanSum / liveHandSamples : 0.0;
+                            double avgHandTipDistance = liveHandSamples > 0 ? liveHandTipDistanceSum / liveHandSamples : 0.0;
+                            double avgFingerChainLength = liveHandSamples > 0 ? liveFingerChainLengthSum / liveHandSamples : 0.0;
+                            LiveMovementFeatures liveMovement = summarizeLiveMovementWindow(liveMovementWindow);
+
+                            LiveIdentityMovementMatch trainingMatch = identifyPatientAndMovementFromTraining(
+                                avgUpperArm,
+                                avgForearm,
+                                avgShoulderWidth,
+                                avgHandSpan,
+                                avgHandTipDistance,
+                                avgFingerChainLength,
+                                liveMovement,
                                 loadedProfiles,
-                                &liveBestScore
+                                movementReferenceProfiles
                             );
-                            if (lengthMatchedPatientId != -1) {
-                                if (lengthMatchedPatientId == livePatientCandidateId) {
+
+                            int matchedPatientId = trainingMatch.valid ? trainingMatch.patientId : -1;
+                            string matchedMovement = trainingMatch.valid ? trainingMatch.movementName : "";
+                            liveBestScore = std::isfinite(trainingMatch.score) ? trainingMatch.score : -1.0;
+
+                            if (matchedPatientId == -1) {
+                                matchedPatientId = identifyPatientFromBiometrics(
+                                    avgUpperArm,
+                                    avgForearm,
+                                    avgShoulderWidth,
+                                    avgHandSpan,
+                                    avgHandTipDistance,
+                                    avgFingerChainLength,
+                                    liveElbowSum / liveIdentificationFrames,
+                                    liveVelocitySum / liveIdentificationFrames,
+                                    liveAbsJerkSum / liveIdentificationFrames,
+                                    loadedProfiles,
+                                    &liveBestScore
+                                );
+                                matchedMovement = "";
+                            }
+
+                            if (matchedPatientId != -1) {
+                                if (matchedPatientId == livePatientCandidateId && matchedMovement == livePatientCandidateMovement) {
                                     livePatientCandidateFrames++;
                                 } else {
-                                    livePatientCandidateId = lengthMatchedPatientId;
+                                    livePatientCandidateId = matchedPatientId;
+                                    livePatientCandidateMovement = matchedMovement;
                                     livePatientCandidateFrames = 1;
                                 }
 
                                 if (livePatientCandidateFrames >= LIVE_PATIENT_LOCK_FRAMES) {
-                                    patientId = lengthMatchedPatientId;
+                                    patientId = matchedPatientId;
+                                    if (!matchedMovement.empty()) {
+                                        activeGAMovement = matchedMovement;
+                                        activeGAScore = liveBestScore;
+                                        const GAMovementProfile* gaMatch = findGAProfileForMovement(
+                                            gaMovementProfiles,
+                                            patientId,
+                                            activeGAMovement
+                                        );
+                                        activeGAFile = gaMatch ? gaMatch->sourcePath : "";
+                                    }
                                 }
-                            } else {
+                            } else if (liveIdentificationFrames > LIVE_IDENTIFICATION_MIN_FRAMES * 3) {
                                 resetLiveIdentificationWindow();
-                                livePatientCandidateId = -1;
-                                livePatientCandidateFrames = 0;
+                            }
+
+                            if (patientId == -1 && liveIdentificationFrames > LIVE_IDENTIFICATION_MIN_FRAMES * 5) {
+                                resetLiveIdentificationWindow();
                             }
                         }
+                    }
+
+                    if (session.sessionType == "Live_Tracking" && patientId != -1) {
+                        livePatientSwitchCandidateId = -1;
+                        livePatientSwitchCandidateFrames = 0;
                     }
 
                     if (session.sessionType == "Live_Tracking" && patientId != -1) {
@@ -2795,6 +2882,24 @@ int main(int argc, char** argv) {
                             activeGAMovement = liveMovement.sampleCount < LIVE_MOVEMENT_MIN_SAMPLES ? "collecting movement..." : "no move match";
                             activeGAFile = "";
                             activeGAScore = movementReferenceScore;
+                        }
+
+                        bool hasMatchedMovement = activeGAMovement == "move1" || activeGAMovement == "move2" || activeGAMovement == "move3";
+                        bool bridgeNeedsUpdate =
+                            patientId != lastBridgePatientId ||
+                            activeGAMovement != lastBridgeMovement ||
+                            curTimeSecs - lastBridgeWriteTime >= 0.75;
+                        if (hasMatchedMovement && bridgeNeedsUpdate) {
+                            writeLatestLimbSelectionJSON(
+                                patientId,
+                                activeGAMovement,
+                                activeGAFile,
+                                activeGAScore,
+                                curTimeSecs
+                            );
+                            lastBridgePatientId = patientId;
+                            lastBridgeMovement = activeGAMovement;
+                            lastBridgeWriteTime = curTimeSecs;
                         }
                     }
 
@@ -2853,7 +2958,7 @@ int main(int argc, char** argv) {
         putText(frame, "SYSTEM MODE: " + session.sessionType, cv::Point(20, 30), FONT_HERSHEY_SIMPLEX, 0.8, Scalar(0, 255, 255), 2);
 
         if (session.sessionType == "Training") {
-            putText(frame, "PATIENT ID: " + to_string(patientId), cv::Point(20, 70), FONT_HERSHEY_SIMPLEX, 0.8, Scalar(255, 255, 255), 2);
+            putText(frame, "SUBJECT ID: " + to_string(patientId), cv::Point(20, 70), FONT_HERSHEY_SIMPLEX, 0.8, Scalar(255, 255, 255), 2);
 
             if (currentRecordingStep < totalRecordingSteps) {
                 double timeElapsed = curTimeSecs - recordingStepStartTime;
@@ -2876,25 +2981,26 @@ int main(int argc, char** argv) {
                 putText(frame, "ALL " + to_string(totalRecordingSteps) + " RECORDINGS COMPLETE - Press 'Q'", cv::Point(20, 150), FONT_HERSHEY_SIMPLEX, 0.8, Scalar(0, 255, 0), 2);
             }
         } else {
-            string scoreText = liveBestScore >= 0.0 ? to_string(static_cast<int>(liveBestScore)) : "waiting";
             if (patientId == -1) {
                 putText(frame, "STATUS: SCANNING BIOMETRICS...", cv::Point(20, 70), FONT_HERSHEY_SIMPLEX, 0.8, Scalar(0, 0, 255), 2);
                 putText(frame, "ID samples: " + to_string(liveIdentificationFrames) + "/" + to_string(LIVE_IDENTIFICATION_MIN_FRAMES),
                     cv::Point(20, 110), FONT_HERSHEY_SIMPLEX, 0.7, Scalar(180, 255, 180), 2);
-                putText(frame, "Profiles loaded: " + to_string(loadedProfiles.size()) + "  Score: " + scoreText,
+                putText(frame, "Profiles loaded: " + to_string(loadedProfiles.size()),
                     cv::Point(20, 145), FONT_HERSHEY_SIMPLEX, 0.6, Scalar(180, 255, 180), 2);
+                if (livePatientCandidateId != -1) {
+                    string candidateText = "Candidate: Subject " + to_string(livePatientCandidateId);
+                    if (!livePatientCandidateMovement.empty()) candidateText += " / " + livePatientCandidateMovement;
+                    candidateText += " (" + to_string(livePatientCandidateFrames) + "/" + to_string(LIVE_PATIENT_LOCK_FRAMES) + ")";
+                    putText(frame, candidateText,
+                        cv::Point(20, 180), FONT_HERSHEY_SIMPLEX, 0.6, Scalar(180, 255, 180), 2);
+                }
             } else {
-                putText(frame, "STATUS: MATCHED - Patient " + to_string(patientId), cv::Point(20, 70), FONT_HERSHEY_SIMPLEX, 0.8, Scalar(0, 255, 0), 2);
-                putText(frame, "Match score: " + scoreText,
-                    cv::Point(20, 110), FONT_HERSHEY_SIMPLEX, 0.7, Scalar(180, 255, 180), 2);
+                putText(frame, "STATUS: MATCHED - Subject " + to_string(patientId), cv::Point(20, 70), FONT_HERSHEY_SIMPLEX, 0.8, Scalar(0, 255, 0), 2);
                 putText(frame, "GA profile: " + activeGAMovement,
-                    cv::Point(20, 145), FONT_HERSHEY_SIMPLEX, 0.7, Scalar(120, 220, 255), 2);
-                string gaScoreText = std::isfinite(activeGAScore) ? to_string(static_cast<int>(activeGAScore)) : "waiting";
-                putText(frame, "GA score: " + gaScoreText,
-                    cv::Point(20, 180), FONT_HERSHEY_SIMPLEX, 0.6, Scalar(120, 220, 255), 2);
+                    cv::Point(20, 110), FONT_HERSHEY_SIMPLEX, 0.7, Scalar(120, 220, 255), 2);
                 if (!activeGAFile.empty()) {
                     putText(frame, "Use: " + fs::path(activeGAFile).filename().string(),
-                        cv::Point(20, 210), FONT_HERSHEY_SIMPLEX, 0.6, Scalar(120, 220, 255), 2);
+                        cv::Point(20, 145), FONT_HERSHEY_SIMPLEX, 0.6, Scalar(120, 220, 255), 2);
                 }
             }
         }

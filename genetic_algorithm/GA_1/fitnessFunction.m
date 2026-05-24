@@ -16,8 +16,7 @@ function fitnessScores = fitnessFunction(population, gaInputPath)
 %                   0 would mean a perfect match with no constraint violations
 %
 % HOW FITNESS IS COMPUTED:
-%   For each chromosome, for each of the 3 recordings, for each of the 13
-%   active joints (wr_pron excluded — unreliable camera signal) — compute
+%   For each chromosome, for each recording, for each active joint — compute
 %   the normalised absolute error between the chromosome's gene value and
 %   the observed value from the recording. Features are weighted by
 %   importance. Then add penalty terms for constraint violations.
@@ -25,10 +24,9 @@ function fitnessScores = fitnessFunction(population, gaInputPath)
 %   Final score = weighted_error + penalties
 %
 % NOTE ON wr_pron:
-%   Wrist pronation is kept in the chromosome (gene indices 16-20) but
-%   excluded from fitness scoring. The palm-normal method is too sensitive
-%   to camera viewpoint during arm movement to produce a reliable signal.
-%   To be revisited once the vision subsystem provides a better estimate.
+%   Wrist pronation is noisy, but excluding it completely lets the GA output
+%   arbitrary wrist values. It is therefore included with a lower reliability
+%   weight so wrist-rotation movements can still be learned.
 %
 % GENE ORDER (must match initPopulation.m exactly):
 %   Joints 1-4:   sh_flex, sh_abd, el_flex, wr_pron  (5 genes each = 20)
@@ -66,8 +64,7 @@ PENALTY_TTP_ORDER =  5.0;   % time_to_peak_min > time_to_peak_max
 %   sh_flex  : -60 (extension) to 180 (full overhead flexion)
 %   sh_abd   :   0 (arm at side) to 180 (full abduction overhead)
 %   el_flex  :   0 (fully extended) to 160 (full flexion, anatomical limit)
-%   wr_pron  :   0 to 180 — EXCLUDED from fitness scoring (unreliable camera signal)
-%                gene kept in chromosome for future use; bounds set wide
+%   wr_pron  :   0 to 180 — lower reliability weight due to camera noise
 %   thumb_MCP:   0 to  70 (anatomical MCP flexion limit)
 %   thumb_PIP:   0 to  90 (IP joint)
 %   index_MCP:   0 to 145 (observed max ~139; anatomical limit ~145)
@@ -96,8 +93,8 @@ bounds = [
       0,   1;  % 13: el_flex · smoothness
     0.3,   7;  % 14: el_flex · ttp_min
     0.3,   7;  % 15: el_flex · ttp_max
-      0, 180;  % 16: wr_pron · max_angle    (EXCLUDED from fitness — unreliable signal)
-      0, 180;  % 17: wr_pron · start_angle  (EXCLUDED from fitness — unreliable signal)
+      0, 180;  % 16: wr_pron · max_angle
+      0, 180;  % 17: wr_pron · start_angle
       0,   1;  % 18: wr_pron · smoothness
     0.3,   7;  % 19: wr_pron · ttp_min
     0.3,   7;  % 20: wr_pron · ttp_max
@@ -286,11 +283,10 @@ for c = 1:popSize
     %   - Average across all valid (recording, joint, feature) combinations
     % ---------------------------------------------------------------------
 
-    % Joint index 4 = wr_pron — excluded from fitness scoring.
-    % The palm-normal pronation computation produces an unreliable signal
-    % due to camera viewpoint sensitivity. Excluded until a better method
-    % is available from the vision subsystem.
+    % Joint index 4 = wr_pron. It is noisy, so score it at lower weight
+    % instead of skipping it completely.
     WR_PRON_JOINT_IDX = 4;
+    WR_PRON_RELIABILITY_WEIGHT = 0.35;
 
     validComparisons = 0;
     weightedErrorSum = 0.0;
@@ -298,9 +294,9 @@ for c = 1:popSize
     for r = 1:numRecordings
         for j = 1:numJoints
 
-            % Skip wr_pron entirely
+            jointReliabilityWeight = 1.0;
             if j == WR_PRON_JOINT_IDX
-                continue
+                jointReliabilityWeight = WR_PRON_RELIABILITY_WEIGHT;
             end
 
             % Base gene index for this joint in the chromosome (1-indexed)
@@ -325,8 +321,8 @@ for c = 1:popSize
                 % Normalised absolute error (0 = perfect, 1 = worst possible)
                 normError = abs(chromVal - obsVal) / range;
 
-                weightedErrorSum = weightedErrorSum + weight * normError;
-                validComparisons = validComparisons + weight;
+                weightedErrorSum = weightedErrorSum + jointReliabilityWeight * weight * normError;
+                validComparisons = validComparisons + jointReliabilityWeight * weight;
             end
         end
     end
