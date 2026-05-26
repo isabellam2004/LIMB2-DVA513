@@ -1,0 +1,15 @@
+.DS_Store
+__pycache__/
+*.pyc
+
+# Runtime output generated while testing.
+Camera_testing/json_files/latency_logs/*.csv
+Camera_testing/json_files/robot_bridge/*.json
+Camera_testing/json_files/robot_command_tests/*.json
+
+# Local Python environments and external dependency builds should not be committed.
+.venv/
+.venv_*/
+.mamba_*/
+HT25_simulation/.venv*/
+HT25_simulation/.mamba*/
